@@ -1,0 +1,293 @@
+namespace rightclickharvest
+
+// Strict, bounded parser and executor for `/rightclickharvest` commands.
+//
+// Client-side (`on_client_command`):
+//   /rightclickharvest
+//   /rightclickharvest config
+//
+// Server-side (`on_command_exec`):
+//   /rightclickharvest status             (perm_level >= 0)
+//   /rightclickharvest get <key>          (perm_level >= 0)
+//   /rightclickharvest set <key> <value>  (perm_level >= 2)
+//   /rightclickharvest reload             (perm_level >= 2)
+//   /rightclickharvest reset              (perm_level >= 2)
+
+/// Minimum vanilla permission level required to mutate or reload server config.
+pub const CMD_ADMIN_PERM_LEVEL: u8 = 2u8
+
+/// Maximum accepted raw command length in bytes.
+pub const CMD_MAX_BYTES: u64 = 256u64
+
+/// Parsed `/rightclickharvest` command variant.
+pub enum ParsedCommand {
+    /// Not a `/rightclickharvest` command; leave to vanilla and other mods.
+    NotOurs
+    /// Open the local client config screen.
+    OpenConfig
+    /// Print all active gameplay config values.
+    Status
+    /// Print a single config key's value.
+    Get { pub key: str }
+    /// Set and persist a single config key.
+    Set { pub key: str, pub value: str }
+    /// Reload config from `config/rightclickharvest.bcfg`.
+    Reload
+    /// Reset config to upstream defaults and persist.
+    Reset
+    /// Recognized `/rightclickharvest` prefix with invalid syntax or arguments.
+    Invalid { pub reason: str }
+}
+
+/// Result of executing a server-side `/rightclickharvest` command.
+pub struct CommandResult {
+    /// True when the command belongs to `rightclickharvest` and should be cancelled from vanilla.
+    pub handled: bool
+    /// True when `cfg` was modified and must be persisted and synced to clients.
+    pub changed: bool
+    /// True when the caller should reload `cfg` from `marrow.Save` and sync to clients.
+    pub reload_requested: bool
+    /// True when the caller lacked `CMD_ADMIN_PERM_LEVEL`.
+    pub denied: bool
+    /// Human-readable feedback line.
+    pub message: str
+}
+
+priv fn split_ascii_tokens(raw: str, max_tokens: u64) -> Option<Vec<str>> {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 {
+            if b[i] < 0x20u8 || b[i] == 0x7Fu8 {
+                return .None
+            }
+            i += 1u64
+        }
+        if out.len() >= max_tokens {
+            return .None
+        }
+        let tok: str = try {
+            std.text.from_utf8_slice(b[start..i])?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        out.push(move tok)
+    }
+    .Some(move out)
+}
+
+priv fn is_our_root(tok: str) -> bool {
+    eq_ascii_trimmed_ci(tok, "rightclickharvest") || eq_ascii_trimmed_ci(tok, "/rightclickharvest")
+}
+
+/// Returns `true` when `raw` starts with `rightclickharvest` (with optional leading `/`) followed by EOF or space.
+@budget(max_heap_allocs: 0)
+pub fn starts_with_rch_command(raw: str) -> bool {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    if i < n && b[i] == 47u8 {
+        i += 1u64
+    }
+    let root: [u8] = "rightclickharvest"
+    if n - i < root.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < root.len() {
+        let c: u8 = b[i + k]
+        let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != root[k] {
+            return false
+        }
+        k += 1u64
+    }
+    let after: u64 = i + root.len()
+    after == n || b[after] == 32u8 || b[after] == 9u8 || b[after] == 10u8 || b[after] == 13u8
+}
+
+/// Parses a raw slash-command string (with or without leading `/`) into a `ParsedCommand`.
+pub fn parse_command(raw: str) -> ParsedCommand {
+    if !starts_with_rch_command(raw) {
+        return .NotOurs
+    }
+    if raw.len() > CMD_MAX_BYTES {
+        return .Invalid { reason: "Command exceeds maximum length (256 bytes)." }
+    }
+    let .Some(toks) = split_ascii_tokens(raw, 4u64) else {
+        return .Invalid { reason: "Usage: /rightclickharvest <config|status|get|set|reload|reset>" }
+    }
+    if toks.len() == 0u64 || !is_our_root(toks[0u64]) {
+        return .NotOurs
+    }
+    if toks.len() == 1u64 {
+        return .OpenConfig
+    }
+    let sub: str = toks[1u64]
+    if eq_ascii_trimmed_ci(sub, "config") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "Usage: /rightclickharvest config" }
+        }
+        .OpenConfig
+    } else if eq_ascii_trimmed_ci(sub, "status") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "Usage: /rightclickharvest status" }
+        }
+        .Status
+    } else if eq_ascii_trimmed_ci(sub, "get") {
+        if toks.len() != 3u64 {
+            return .Invalid { reason: "Usage: /rightclickharvest get <key>" }
+        }
+        .Get { key: toks[2u64].clone() }
+    } else if eq_ascii_trimmed_ci(sub, "set") {
+        if toks.len() != 4u64 {
+            return .Invalid { reason: "Usage: /rightclickharvest set <key> <value>" }
+        }
+        .Set { key: toks[2u64].clone(), value: toks[3u64].clone() }
+    } else if eq_ascii_trimmed_ci(sub, "reload") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "Usage: /rightclickharvest reload" }
+        }
+        .Reload
+    } else if eq_ascii_trimmed_ci(sub, "reset") {
+        if toks.len() != 2u64 {
+            return .Invalid { reason: "Usage: /rightclickharvest reset" }
+        }
+        .Reset
+    } else {
+        .Invalid { reason: "Usage: /rightclickharvest <config|status|get|set|reload|reset>" }
+    }
+}
+
+/// Evaluates a server-side `/rightclickharvest` command with strict `perm_level` enforcement.
+pub fn eval_server_command(mut cfg: Config, raw: str, perm_level: u8) -> CommandResult {
+    match parse_command(raw) {
+        .NotOurs => CommandResult {
+            handled: false
+            changed: false
+            reload_requested: false
+            denied: false
+            message: ""
+        },
+        .OpenConfig => CommandResult {
+            handled: true
+            changed: false
+            reload_requested: false
+            denied: false
+            message: "RightClickHarvest config: ${config_summary(cfg)}"
+        },
+        .Status => CommandResult {
+            handled: true
+            changed: false
+            reload_requested: false
+            denied: false
+            message: "RightClickHarvest: ${config_summary(cfg)}"
+        },
+        .Get { key } => {
+            match config_get_field(cfg, key) {
+                .Some(val) => CommandResult {
+                    handled: true
+                    changed: false
+                    reload_requested: false
+                    denied: false
+                    message: "RightClickHarvest $key = $val"
+                },
+                .None => CommandResult {
+                    handled: true
+                    changed: false
+                    reload_requested: false
+                    denied: false
+                    message: "Unknown RightClickHarvest config key: $key"
+                },
+            }
+        },
+        .Set { key, value } => {
+            if perm_level < CMD_ADMIN_PERM_LEVEL {
+                return CommandResult {
+                    handled: true
+                    changed: false
+                    reload_requested: false
+                    denied: true
+                    message: "Permission denied: requires permission level 2."
+                }
+            }
+            if !config_set_field(mut cfg, key, value) {
+                return CommandResult {
+                    handled: true
+                    changed: false
+                    reload_requested: false
+                    denied: false
+                    message: "Invalid key or value for /rightclickharvest set $key $value"
+                }
+            }
+            let shown: str = config_get_field(cfg, key).unwrap_or(value.clone())
+            CommandResult {
+                handled: true
+                changed: true
+                reload_requested: false
+                denied: false
+                message: "Set RightClickHarvest $key = $shown"
+            }
+        },
+        .Reload => {
+            if perm_level < CMD_ADMIN_PERM_LEVEL {
+                return CommandResult {
+                    handled: true
+                    changed: false
+                    reload_requested: false
+                    denied: true
+                    message: "Permission denied: requires permission level 2."
+                }
+            }
+            CommandResult {
+                handled: true
+                changed: false
+                reload_requested: true
+                denied: false
+                message: "Reloaded RightClickHarvest config."
+            }
+        },
+        .Reset => {
+            if perm_level < CMD_ADMIN_PERM_LEVEL {
+                return CommandResult {
+                    handled: true
+                    changed: false
+                    reload_requested: false
+                    denied: true
+                    message: "Permission denied: requires permission level 2."
+                }
+            }
+            let def: Config = config_default()
+            cfg.require_hoe = def.require_hoe
+            cfg.harvest_in_radius = def.harvest_in_radius
+            cfg.hunger_level = def.hunger_level
+            cfg.experience_type = def.experience_type
+            CommandResult {
+                handled: true
+                changed: true
+                reload_requested: false
+                denied: false
+                message: "Reset RightClickHarvest config to defaults."
+            }
+        },
+        .Invalid { reason } => CommandResult {
+            handled: true
+            changed: false
+            reload_requested: false
+            denied: false
+            message: move reason
+        },
+    }
+}

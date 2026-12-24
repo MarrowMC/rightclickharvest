@@ -1,0 +1,370 @@
+namespace rightclickharvest
+
+// Native Minecraft-style in-game configuration screen built strictly on
+// `kit_vanilla.*_sdk` and `marrow.Ui` (integer pixel grid, `radius_px = 0`,
+// stepped 9-slice bevels, recessed list well, chunky beveled buttons, zero
+// rounded pills or web-style cards).
+
+/// Non-zero local `MarrowScreen` identifier (`"RC"` = `0x5243`).
+pub const CONFIG_SCREEN_ID: u16 = 0x5243u16
+
+/// Preferred logical width of the config panel in GUI pixels.
+pub const CONFIG_PANEL_W: f32 = 296.0f32
+
+/// Preferred logical height of the config panel in GUI pixels.
+pub const CONFIG_PANEL_H: f32 = 186.0f32
+
+/// Duration (in client ticks) to display `Copied!` after clicking a link button.
+pub const LINK_COPIED_TICKS: u32 = 40u32
+
+priv const CS_BACKDROP_RGBA: u32 = 0x00000099u32
+priv const CS_ROW_ALT_RGBA: u32 = 0xFFFFFF0Au32
+priv const CS_PAD: f32 = 10.0f32
+priv const CS_HEADER_H: f32 = 22.0f32
+priv const CS_ROW_H: f32 = 24.0f32
+priv const CS_WELL_PAD: f32 = 4.0f32
+priv const CS_LINK_H: f32 = 18.0f32
+priv const CS_FOOTER_H: f32 = 20.0f32
+priv const CS_GAP: f32 = 6.0f32
+priv const CS_CTRL_W: f32 = 96.0f32
+priv const CS_CTRL_H: f32 = 20.0f32
+
+/// Integer-snapped geometry of the RightClickHarvest config screen.
+@derive(Copy)
+pub struct ConfigScreenLayout {
+    /// Outer 9-slice panel rectangle.
+    pub panel: marrow.Rect
+    /// Recessed inset well holding the 4 visible config options.
+    pub well: marrow.Rect
+    /// Row 0 (`requireHoe`).
+    pub row_require_hoe: marrow.Rect
+    /// Row 1 (`harvestInRadius`).
+    pub row_harvest_radius: marrow.Rect
+    /// Row 2 (`hungerLevel`).
+    pub row_hunger: marrow.Rect
+    /// Row 3 (`experienceType`).
+    pub row_exp: marrow.Rect
+    /// Cycle button rectangle for `hungerLevel`.
+    pub btn_hunger: marrow.Rect
+    /// Cycle button rectangle for `experienceType`.
+    pub btn_exp: marrow.Rect
+    /// Upstream Discord link copy button.
+    pub btn_discord: marrow.Rect
+    /// Upstream GitHub link copy button.
+    pub btn_github: marrow.Rect
+    /// Upstream Modrinth link copy button.
+    pub btn_modrinth: marrow.Rect
+    /// Footer `Reset` button.
+    pub btn_reset: marrow.Rect
+    /// Footer `Cancel` button.
+    pub btn_cancel: marrow.Rect
+    /// Footer `Done` button.
+    pub btn_done: marrow.Rect
+}
+
+/// Action returned by one rendered frame of `draw_config_screen`.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Keep screen open; `draft` may have been mutated in place.
+    None
+    /// Save `draft` and close the screen.
+    SaveAndClose
+    /// Discard `draft` and close the screen.
+    CancelAndClose
+    /// Copy upstream link `0` (Discord), `1` (GitHub), or `2` (Modrinth) to clipboard.
+    CopyLink { pub index: u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cs_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cs_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Computes integer-snapped, viewport-centered `ConfigScreenLayout` for `(vw, vh)`.
+@budget(max_heap_allocs: 0)
+pub fn compute_config_layout(raw_vw: f32, raw_vh: f32) -> ConfigScreenLayout {
+    let vw: f32 = if std.f32.is_finite(raw_vw) && raw_vw > 0.0f32 { std.f32.floor(raw_vw) } else { 320.0f32 }
+    let vh: f32 = if std.f32.is_finite(raw_vh) && raw_vh > 0.0f32 { std.f32.floor(raw_vh) } else { 200.0f32 }
+    let pw: f32 = std.f32.floor(cs_max(220.0f32, cs_min(CONFIG_PANEL_W, vw - 16.0f32)))
+    let ph: f32 = std.f32.floor(cs_max(168.0f32, cs_min(CONFIG_PANEL_H, vh - 12.0f32)))
+    let px: f32 = std.f32.floor(cs_max(0.0f32, (vw - pw) * 0.5f32))
+    let py: f32 = std.f32.floor(cs_max(0.0f32, (vh - ph) * 0.5f32))
+
+    let inner_x: f32 = px + CS_PAD
+    let inner_w: f32 = pw - CS_PAD * 2.0f32
+
+    let footer_y: f32 = py + ph - CS_PAD - CS_FOOTER_H
+    let link_y: f32 = footer_y - CS_GAP - CS_LINK_H
+    let well_y: f32 = py + CS_HEADER_H
+    let well_h: f32 = cs_max(88.0f32, link_y - CS_GAP - well_y)
+
+    let rx: f32 = inner_x + CS_WELL_PAD
+    let rw: f32 = inner_w - CS_WELL_PAD * 2.0f32
+    let row_h: f32 = std.f32.floor(cs_min(CS_ROW_H, (well_h - CS_WELL_PAD * 2.0f32) * 0.25f32))
+    let rows_total_h: f32 = row_h * 4.0f32
+    let ry0: f32 = well_y + std.f32.floor((well_h - rows_total_h) * 0.5f32)
+    let ry1: f32 = ry0 + row_h
+    let ry2: f32 = ry1 + row_h
+    let ry3: f32 = ry2 + row_h
+
+    let ctrl_w: f32 = std.f32.floor(cs_min(CS_CTRL_W, rw * 0.44f32))
+    let ctrl_h: f32 = std.f32.floor(cs_min(CS_CTRL_H, row_h - 2.0f32))
+    let ctrl_x: f32 = rx + rw - ctrl_w - 4.0f32
+    let ctrl_off_y: f32 = std.f32.floor((row_h - ctrl_h) * 0.5f32)
+
+    let third_gap: f32 = 4.0f32
+    let third_w: f32 = std.f32.floor((inner_w - third_gap * 2.0f32) / 3.0f32)
+    let third_last_w: f32 = inner_w - (third_w + third_gap) * 2.0f32
+    let bx0: f32 = inner_x
+    let bx1: f32 = inner_x + third_w + third_gap
+    let bx2: f32 = bx1 + third_w + third_gap
+
+    ConfigScreenLayout {
+        panel: marrow.rect(px, py, pw, ph)
+        well: marrow.rect(inner_x, well_y, inner_w, well_h)
+        row_require_hoe: marrow.rect(rx, ry0, rw, row_h)
+        row_harvest_radius: marrow.rect(rx, ry1, rw, row_h)
+        row_hunger: marrow.rect(rx, ry2, rw, row_h)
+        row_exp: marrow.rect(rx, ry3, rw, row_h)
+        btn_hunger: marrow.rect(ctrl_x, ry2 + ctrl_off_y, ctrl_w, ctrl_h)
+        btn_exp: marrow.rect(ctrl_x, ry3 + ctrl_off_y, ctrl_w, ctrl_h)
+        btn_discord: marrow.rect(bx0, link_y, third_w, CS_LINK_H)
+        btn_github: marrow.rect(bx1, link_y, third_w, CS_LINK_H)
+        btn_modrinth: marrow.rect(bx2, link_y, third_last_w, CS_LINK_H)
+        btn_reset: marrow.rect(bx0, footer_y, third_w, CS_FOOTER_H)
+        btn_cancel: marrow.rect(bx1, footer_y, third_w, CS_FOOTER_H)
+        btn_done: marrow.rect(bx2, footer_y, third_last_w, CS_FOOTER_H)
+    }
+}
+
+priv fn cs_fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    marrow.Ui.surface(
+        kit_vanilla.snap_rect(r),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+}
+
+/// Wraps plain text on ASCII spaces into lines of at most `max_cols` bytes (preserving UTF-8 boundaries).
+pub fn wrap_tooltip_text(text: str, max_cols: u64) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    if text.is_empty() || max_cols == 0u64 {
+        return lines
+    }
+    let words: Vec<str> = text.split(" ")
+    let cur: str = ""
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w: str = words[i]
+        if w.is_empty() {
+            i += 1u64
+            continue
+        }
+        if cur.is_empty() {
+            cur = w.clone()
+        } else if cur.len() + 1u64 + w.len() <= max_cols {
+            cur.push(" ")
+            cur.push(w)
+        } else {
+            lines.push(cur.clone())
+            cur = w.clone()
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() {
+        lines.push(move cur)
+    }
+    lines
+}
+
+/// Returns the URL for upstream link button `index` (`0` Discord, `1` GitHub, `2` Modrinth).
+@budget(max_heap_allocs: 0)
+pub fn link_url_for(index: u8) -> str {
+    match index {
+        0u8 => LINK_DISCORD_URL,
+        1u8 => LINK_GITHUB_URL,
+        _ => LINK_MODRINTH_URL,
+    }
+}
+
+/// Renders one frame of the RightClickHarvest config screen and returns the triggered action.
+pub fn draw_config_screen(
+    mut draft: Config,
+    copied_link_idx: u8,
+    copied_link_ticks: u32,
+) -> ConfigScreenAction needs { marrow.Ui, marrow.Assets } {
+    let (raw_vw, raw_vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(raw_vw) || !std.f32.is_finite(raw_vh) || !(raw_vw > 0.0f32) || !(raw_vh > 0.0f32) {
+        return .None
+    }
+    let vw: f32 = std.f32.floor(raw_vw)
+    let vh: f32 = std.f32.floor(raw_vh)
+    let lay: ConfigScreenLayout = compute_config_layout(vw, vh)
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+
+    // Full-screen dim backdrop and mouse capture so clicks never leak to the 3D world.
+    cs_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), CS_BACKDROP_RGBA)
+    marrow.Ui.capture_mouse()
+
+    let title: str = tr("config.rightclickharvest.title", "Right Click Harvest Config")
+    // `container_panel_sdk` draws the notched 9-slice bevel and registers a HUD exclusion zone.
+    kit_vanilla.container_panel_sdk(th, "rch.cfg.panel", title, lay.panel)
+    let _inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "rch.cfg.well", lay.well)
+
+    // Subtle alternating row shading inside the single recessed well.
+    cs_fill(lay.row_harvest_radius, CS_ROW_ALT_RGBA)
+    cs_fill(lay.row_exp, CS_ROW_ALT_RGBA)
+
+    let lbl_hoe: str = tr("config.rightclickharvest.requireHoe", "Require Hoe")
+    let lbl_rad: str = tr("config.rightclickharvest.harvestInRadius", "Harvest in Radius")
+    let lbl_hng: str = tr("config.rightclickharvest.hungerLevel", "Hunger Level")
+    let lbl_exp: str = tr("config.rightclickharvest.experienceType", "XP Type")
+
+    let pad_row0: marrow.Rect = marrow.rect(
+        lay.row_require_hoe.x + 4.0f32,
+        lay.row_require_hoe.y,
+        lay.row_require_hoe.w - 8.0f32,
+        lay.row_require_hoe.h,
+    )
+    let pad_row1: marrow.Rect = marrow.rect(
+        lay.row_harvest_radius.x + 4.0f32,
+        lay.row_harvest_radius.y,
+        lay.row_harvest_radius.w - 8.0f32,
+        lay.row_harvest_radius.h,
+    )
+    draft.require_hoe = kit_vanilla.mc_toggle_sdk(th, "rch.cfg.require_hoe", lbl_hoe, draft.require_hoe, pad_row0)
+    draft.harvest_in_radius = kit_vanilla.mc_toggle_sdk(th, "rch.cfg.harvest_in_radius", lbl_rad, draft.harvest_in_radius, pad_row1)
+
+    let lh: f32 = marrow.Ui.line_height(0u8, 1.0f32)
+    let hng_ty: f32 = kit_vanilla.snap_px(lay.row_hunger.y + (lay.row_hunger.h - lh) * 0.5f32)
+    kit_vanilla.mc_label_sdk(th, "rch.cfg.hunger_label", lbl_hng, lay.row_hunger.x + 5.0f32, hng_ty)
+    let hng_opts: [str; 4] = [
+        tr_hunger(.None),
+        tr_hunger(.Low),
+        tr_hunger(.Normal),
+        tr_hunger(.High),
+    ]
+    let next_hng: u32 = kit_vanilla.mc_cycle_button_sdk(
+        th,
+        "rch.cfg.hunger_level",
+        "",
+        hng_opts,
+        hunger_to_u8(draft.hunger_level).to_u32(),
+        lay.btn_hunger,
+    )
+    if hunger_from_u8(next_hng.to_u8()) is .Some(hl) {
+        draft.hunger_level = hl
+    }
+
+    let exp_ty: f32 = kit_vanilla.snap_px(lay.row_exp.y + (lay.row_exp.h - lh) * 0.5f32)
+    kit_vanilla.mc_label_sdk(th, "rch.cfg.exp_label", lbl_exp, lay.row_exp.x + 5.0f32, exp_ty)
+    let exp_opts: [str; 3] = [
+        tr_exp(.None),
+        tr_exp(.Cost),
+        tr_exp(.Reward),
+    ]
+    let next_exp: u32 = kit_vanilla.mc_cycle_button_sdk(
+        th,
+        "rch.cfg.experience_type",
+        "",
+        exp_opts,
+        exp_to_u8(draft.experience_type).to_u32(),
+        lay.btn_exp,
+    )
+    if exp_from_u8(next_exp.to_u8()) is .Some(et) {
+        draft.experience_type = et
+    }
+
+    let action: ConfigScreenAction = .None
+
+    // Upstream Config.getLinks() row (copies URL to clipboard).
+    let d_lbl: str = if copied_link_ticks > 0u32 && copied_link_idx == 0u8 { "Copied!" } else { "Discord" }
+    let g_lbl: str = if copied_link_ticks > 0u32 && copied_link_idx == 1u8 { "Copied!" } else { "GitHub" }
+    let m_lbl: str = if copied_link_ticks > 0u32 && copied_link_idx == 2u8 { "Copied!" } else { "Modrinth" }
+    if kit_vanilla.mc_button_sdk(th, "rch.cfg.link_discord", d_lbl, true, lay.btn_discord) {
+        action = .CopyLink { index: 0u8 }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rch.cfg.link_github", g_lbl, true, lay.btn_github) {
+        action = .CopyLink { index: 1u8 }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rch.cfg.link_modrinth", m_lbl, true, lay.btn_modrinth) {
+        action = .CopyLink { index: 2u8 }
+    }
+
+    // Footer buttons: Reset, Cancel, Done.
+    let def: Config = config_default()
+    let can_reset: bool = !config_gameplay_eq(draft, def)
+    if kit_vanilla.mc_button_sdk(th, "rch.cfg.reset", "Reset", can_reset, lay.btn_reset) {
+        draft.require_hoe = def.require_hoe
+        draft.harvest_in_radius = def.harvest_in_radius
+        draft.hunger_level = def.hunger_level
+        draft.experience_type = def.experience_type
+    }
+    if kit_vanilla.mc_button_sdk(th, "rch.cfg.cancel", "Cancel", true, lay.btn_cancel) {
+        action = .CancelAndClose
+    }
+    if kit_vanilla.mc_button_sdk(th, "rch.cfg.done", "Done", true, lay.btn_done) {
+        action = .SaveAndClose
+    }
+
+    // Hover tooltips drawn last on the topmost tooltip layer.
+    if marrow.Ui.hit_test(lay.row_require_hoe) {
+        let tip: str = tr(
+            "config.rightclickharvest.requireHoe.tooltip",
+            "Only allow harvesting certain crops (e.g. wheat, carrots) if the player is holding a hoe in their hand.",
+        )
+        let wrapped: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "rch.cfg.tip", lbl_hoe, wrapped.view_of())
+    } else if marrow.Ui.hit_test(lay.row_harvest_radius) {
+        let tip: str = tr(
+            "config.rightclickharvest.harvestInRadius.tooltip",
+            "Make hoes of different tiers harvest multiple blocks in a radius.",
+        )
+        let wrapped: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "rch.cfg.tip", lbl_rad, wrapped.view_of())
+    } else if marrow.Ui.hit_test(lay.row_hunger) {
+        let tip: str = tr(
+            "config.rightclickharvest.hungerLevel.tooltip",
+            "The food usage when harvesting crops.",
+        )
+        let wrapped: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "rch.cfg.tip", lbl_hng, wrapped.view_of())
+    } else if marrow.Ui.hit_test(lay.row_exp) {
+        let tip: str = tr(
+            "config.rightclickharvest.experienceType.tooltip",
+            "Whether XP should be taken or given for harvesting.",
+        )
+        let wrapped: Vec<str> = wrap_tooltip_text(tip, 40u64)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "rch.cfg.tip", lbl_exp, wrapped.view_of())
+    } else if marrow.Ui.hit_test(lay.btn_discord) {
+        let tip: str = tr("config.rightclickharvest.discord", "Chat on Discord")
+        let lines: [str; 1] = ["Click to copy upstream link"]
+        kit_vanilla.mc_tooltip_themed_sdk(th, "rch.cfg.tip", tip, lines)
+    } else if marrow.Ui.hit_test(lay.btn_github) {
+        let tip: str = tr("config.rightclickharvest.github", "Report bugs and request new features on GitHub")
+        let lines: [str; 1] = ["Click to copy upstream link"]
+        kit_vanilla.mc_tooltip_themed_sdk(th, "rch.cfg.tip", tip, lines)
+    } else if marrow.Ui.hit_test(lay.btn_modrinth) {
+        let tip: str = tr("config.rightclickharvest.modrinth", "Check for updates on Modrinth")
+        let lines: [str; 1] = ["Click to copy upstream link"]
+        kit_vanilla.mc_tooltip_themed_sdk(th, "rch.cfg.tip", tip, lines)
+    }
+
+    action
+}

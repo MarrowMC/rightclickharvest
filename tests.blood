@@ -1,0 +1,1565 @@
+namespace rightclickharvest
+
+// Comprehensive unit, `marrow.SimHost`, `SimHarvestBackend`, property,
+// conservation, security, UI, and zero-allocation budget tests.
+
+// ---------------------------------------------------------------------------
+// 1. Deterministic `SimHarvestBackend` test harness
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct PosKey {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq)
+priv struct LootEntry {
+    pub state_id: u32
+    pub item_hash: u64
+    pub base_count: i64
+    pub fortune_bonus: i64
+}
+
+@derive(Copy, Eq)
+priv struct DropRecord {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub item_hash: u64
+    pub count: i64
+}
+
+@derive(Copy, Eq)
+priv struct StatRecord {
+    pub player_id: u32
+    pub stat_type: u8
+    pub target_hash: u64
+    pub amount: i32
+}
+
+@derive(Copy, Eq)
+priv struct BlockEntry {
+    pub pos: PosKey
+    pub state_id: u32
+}
+
+@derive(Copy, Eq)
+priv struct TagEntry {
+    pub block_hash: u64
+    pub flags: BlockTagFlags
+}
+
+priv struct FakeWorld {
+    pub hashes: CachedHashes
+    pub player: PlayerSnapshot
+    pub has_player: bool
+    pub held_durability: u32
+    pub held_max_durability: u32
+    pub held_unbreakable: bool
+    pub held_fortune: i64
+    pub held_skip_next_damage: bool
+    pub block_drops_rule: bool
+    pub min_y: i32
+    pub max_y: i32
+    pub blocks: Vec<BlockEntry>
+    pub plants: Vec<PlantInfo>
+    pub tags: Vec<TagEntry>
+    pub loot: Vec<LootEntry>
+    pub denied: Vec<PosKey>
+    pub vetoed: Vec<PosKey>
+    pub drops: Vec<DropRecord>
+    pub stats: Vec<StatRecord>
+    pub sounds: Vec<u64>
+    pub after_events: Vec<HarvestContext>
+    pub exhaustion: f32
+    pub xp_delta_total: i32
+    pub xp_orbs_total: i32
+    pub xp_orb_calls: u32
+    pub swings: u32
+    pub warnings_sent: u32
+    pub warned_saves: u32
+    pub tool_breaks: u32
+    pub spawn_after_break_calls: u32
+}
+
+priv fn fw_new() -> FakeWorld {
+    let h: CachedHashes = cached_hashes_new()
+    FakeWorld {
+        hashes: h
+        player: PlayerSnapshot {
+            player_id: 1u32
+            game_mode: marrow.GAME_MODE_SURVIVAL
+            crouching: false
+            instabuild: false
+            food_level: 20u32
+            xp_level: 5i32
+            pos: marrow.Vec3d { x: 4.5, y: 2.0, z: 4.5 }
+            held_item_hash: 0u64
+            held_empty: true
+            hoe_tier: .None
+        }
+        has_player: true
+        held_durability: 0u32
+        held_max_durability: 0u32
+        held_unbreakable: false
+        held_fortune: 0i64
+        held_skip_next_damage: false
+        block_drops_rule: true
+        min_y: -64i32
+        max_y: 319i32
+        blocks: Vec.new<BlockEntry>()
+        plants: Vec.new<PlantInfo>()
+        tags: Vec.new<TagEntry>()
+        loot: Vec.new<LootEntry>()
+        denied: Vec.new<PosKey>()
+        vetoed: Vec.new<PosKey>()
+        drops: Vec.new<DropRecord>()
+        stats: Vec.new<StatRecord>()
+        sounds: Vec.new<u64>()
+        after_events: Vec.new<HarvestContext>()
+        exhaustion: 0.0f32
+        xp_delta_total: 0i32
+        xp_orbs_total: 0i32
+        xp_orb_calls: 0u32
+        swings: 0u32
+        warnings_sent: 0u32
+        warned_saves: 0u32
+        tool_breaks: 0u32
+        spawn_after_break_calls: 0u32
+    }
+}
+
+priv fn fw_get_state(w: FakeWorld, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    let key: PosKey = PosKey { dim, x, y, z }
+    let i: u64 = 0u64
+    while i < w.blocks.len() {
+        if w.blocks[i].pos == key {
+            return w.blocks[i].state_id
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+priv fn fw_set_state(mut w: FakeWorld, dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+    let key: PosKey = PosKey { dim, x, y, z }
+    let i: u64 = 0u64
+    while i < w.blocks.len() {
+        if w.blocks[i].pos == key {
+            w.blocks[i].state_id = state_id
+            return
+        }
+        i += 1u64
+    }
+    w.blocks.push(BlockEntry { pos: key, state_id })
+}
+
+priv fn fw_plant_for(w: FakeWorld, state_id: u32) -> PlantInfo {
+    if state_id == 0u32 {
+        return plant_info_none()
+    }
+    let i: u64 = 0u64
+    while i < w.plants.len() {
+        if w.plants[i].state_id == state_id {
+            return w.plants[i]
+        }
+        i += 1u64
+    }
+    plant_info_none()
+}
+
+priv fn fw_stat_total(w: FakeWorld, stat_type: u8, target_hash: u64) -> i32 {
+    let sum: i32 = 0i32
+    let i: u64 = 0u64
+    while i < w.stats.len() {
+        if w.stats[i].stat_type == stat_type && w.stats[i].target_hash == target_hash {
+            sum += w.stats[i].amount
+        }
+        i += 1u64
+    }
+    sum
+}
+
+priv fn fw_drop_total(w: FakeWorld, item_hash: u64) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < w.drops.len() {
+        if w.drops[i].item_hash == item_hash {
+            sum += w.drops[i].count
+        }
+        i += 1u64
+    }
+    sum
+}
+
+priv fn fw_equip_hoe(mut w: FakeWorld, id: str, tier: HoeTier, dur: u32, max_dur: u32) {
+    w.player.held_item_hash = marrow.channel_hash(id)
+    w.player.held_empty = false
+    w.player.hoe_tier = tier
+    w.held_durability = dur
+    w.held_max_durability = max_dur
+    w.held_unbreakable = false
+}
+
+priv fn fw_register_wheat(mut w: FakeWorld) {
+    let bh: u64 = marrow.channel_hash("minecraft:wheat")
+    let seed: u64 = marrow.channel_hash("minecraft:wheat_seeds")
+    // state 10 = wheat[age=0], state 13 = wheat[age=3], state 17 = wheat[age=7]
+    w.plants.push(PlantInfo {
+        kind: .Crop, state_id: 10u32, age: 0u16, max_age: 7u16, is_mature: false,
+        replant_state_id: 10u32, block_hash: bh, clone_item_hash: seed, block_item_hash: seed,
+    })
+    w.plants.push(PlantInfo {
+        kind: .Crop, state_id: 13u32, age: 3u16, max_age: 7u16, is_mature: false,
+        replant_state_id: 10u32, block_hash: bh, clone_item_hash: seed, block_item_hash: seed,
+    })
+    w.plants.push(PlantInfo {
+        kind: .Crop, state_id: 17u32, age: 7u16, max_age: 7u16, is_mature: true,
+        replant_state_id: 10u32, block_hash: bh, clone_item_hash: seed, block_item_hash: seed,
+    })
+    w.loot.push(LootEntry { state_id: 17u32, item_hash: bh, base_count: 1i64, fortune_bonus: 0i64 })
+    w.loot.push(LootEntry { state_id: 17u32, item_hash: seed, base_count: 2i64, fortune_bonus: 1i64 })
+}
+
+priv fn fw_fill_wheat_grid(mut w: FakeWorld, cx: i32, y: i32, cz: i32, half: i32, state_id: u32) {
+    let x: i32 = cx - half
+    while x <= cx + half {
+        let z: i32 = cz - half
+        while z <= cz + half {
+            fw_set_state(mut w, 0i32, x, y, z, state_id)
+            z += 1i32
+        }
+        x += 1i32
+    }
+}
+
+priv fn fw_count_state(w: FakeWorld, state_id: u32) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < w.blocks.len() {
+        if w.blocks[i].state_id == state_id {
+            c += 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv layer SimHarvestBackend(state: std.sync.Shared<std.sync.Mutex<FakeWorld>>): HarvestBackend {
+    fn player_snapshot(player_id: u32) -> Option<PlayerSnapshot> {
+        std.sync.Shared.with_mutex<FakeWorld, Option<PlayerSnapshot>>(state, |mut w: FakeWorld| -> Option<PlayerSnapshot> {
+            if w.has_player && w.player.player_id == player_id { .Some(w.player) } else { .None }
+        })
+    }
+    fn plant_at(dim: i32, x: i32, y: i32, z: i32) -> PlantInfo {
+        std.sync.Shared.with_mutex<FakeWorld, PlantInfo>(state, |mut w: FakeWorld| -> PlantInfo {
+            let sid: u32 = fw_get_state(w, dim, x, y, z)
+            fw_plant_for(w, sid)
+        })
+    }
+    fn block_tags(block_hash: u64) -> BlockTagFlags {
+        std.sync.Shared.with_mutex<FakeWorld, BlockTagFlags>(state, |mut w: FakeWorld| -> BlockTagFlags {
+            let i: u64 = 0u64
+            while i < w.tags.len() {
+                if w.tags[i].block_hash == block_hash {
+                    return w.tags[i].flags
+                }
+                i += 1u64
+            }
+            block_tag_flags_none()
+        })
+    }
+    fn world_y_bounds(_dim: i32) -> (i32, i32) {
+        std.sync.Shared.with_mutex<FakeWorld, (i32, i32)>(state, |mut w: FakeWorld| -> (i32, i32) {
+            (w.min_y, w.max_y)
+        })
+    }
+    fn may_interact(_player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<FakeWorld, bool>(state, |mut w: FakeWorld| -> bool {
+            let k: PosKey = PosKey { dim, x, y, z }
+            !w.denied.contains(k)
+        })
+    }
+    fn is_break_or_place_cancelled(_player_id: u32, dim: i32, x: i32, y: i32, z: i32, _state_id: u32) -> bool {
+        std.sync.Shared.with_mutex<FakeWorld, bool>(state, |mut w: FakeWorld| -> bool {
+            let k: PosKey = PosKey { dim, x, y, z }
+            w.vetoed.contains(k)
+        })
+    }
+    fn award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.stats.push(StatRecord { player_id, stat_type, target_hash, amount })
+        })
+    }
+    fn drop_block_loot(
+        _dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        _player_id: u32,
+        replant_item_hash: u64,
+        remove_replant: bool,
+    ) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            let ih: [u64; 8] = [0u64; 8]
+            let cnt: [i64; 8] = [0i64; 8]
+            let n: u64 = 0u64
+            let fort: i64 = if w.player.held_empty { 0i64 } else { w.held_fortune }
+            let i: u64 = 0u64
+            while i < w.loot.len() && n < 8u64 {
+                if w.loot[i].state_id == state_id {
+                    ih[n] = w.loot[i].item_hash
+                    cnt[n] = w.loot[i].base_count + w.loot[i].fortune_bonus * fort
+                    n += 1u64
+                }
+                i += 1u64
+            }
+            let _: bool = subtract_replant_drop(ih[0u64..n], mut cnt, replant_item_hash, w.hashes.item_air, remove_replant)
+            if w.block_drops_rule {
+                let k: u64 = 0u64
+                while k < n {
+                    if cnt[k] > 0i64 {
+                        w.drops.push(DropRecord { x, y, z, item_hash: ih[k], count: cnt[k] })
+                    }
+                    k += 1u64
+                }
+            }
+            w.spawn_after_break_calls += 1u32
+        })
+    }
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            let prev_kind: PlantKind = fw_plant_for(w, fw_get_state(w, dim, x, y, z)).kind
+            fw_set_state(mut w, dim, x, y, z, state_id)
+            // Mirror vanilla neighbor-update cascade for sugar cane / cactus above a removed segment.
+            if state_id == 0u32 && is_tall_plant_kind(prev_kind) {
+                let cy: i32 = y + 1i32
+                while cy <= w.max_y {
+                    let above: PlantInfo = fw_plant_for(w, fw_get_state(w, dim, x, cy, z))
+                    if above.kind != prev_kind {
+                        break
+                    }
+                    fw_set_state(mut w, dim, x, cy, z, 0u32)
+                    if w.block_drops_rule {
+                        w.drops.push(DropRecord { x, y: cy, z, item_hash: above.block_item_hash, count: 1i64 })
+                    }
+                    cy += 1i32
+                }
+            }
+        })
+    }
+    fn damage_main_hand(_player_id: u32, amount: u32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            if w.player.instabuild || w.player.held_empty || w.held_unbreakable || w.held_max_durability == 0u32 {
+                return
+            }
+            if w.held_skip_next_damage {
+                w.held_skip_next_damage = false
+                return
+            }
+            if amount >= w.held_durability {
+                w.held_durability = 0u32
+                w.player.held_item_hash = 0u64
+                w.player.held_empty = true
+                w.player.hoe_tier = .None
+                w.held_fortune = 0i64
+                w.tool_breaks += 1u32
+            } else {
+                w.held_durability -= amount
+            }
+        })
+    }
+    fn add_exhaustion(_player_id: u32, amount: f32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            if !w.player.instabuild {
+                w.exhaustion += amount
+            }
+        })
+    }
+    fn add_xp_points(_player_id: u32, delta: i32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.xp_delta_total += delta
+        })
+    }
+    fn spawn_xp_orb(_dim: i32, _pos: marrow.Vec3d, amount: i32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.xp_orbs_total += amount
+            w.xp_orb_calls += 1u32
+        })
+    }
+    fn play_sound(sound_hash: u64, _dim: i32, _pos: marrow.Vec3d, _volume: f32, _pitch: f32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.sounds.push(sound_hash)
+        })
+    }
+    fn swing_main_hand(_player_id: u32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.swings += 1u32
+        })
+    }
+    fn send_hoe_warning(_player_id: u32) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.warnings_sent += 1u32
+        })
+    }
+    fn save_warned_flag() {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.warned_saves += 1u32
+        })
+    }
+    fn after_harvest(ctx: HarvestContext) {
+        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+            w.after_events.push(ctx)
+        })
+    }
+}
+
+priv fn run_fw(
+    s: std.sync.Shared<std.sync.Mutex<FakeWorld>>,
+    mut cfg: Config,
+    mut rng: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hand: u8,
+) -> HarvestOutcome {
+    let h: CachedHashes = cached_hashes_new()
+    provide { SimHarvestBackend(s) } {
+        run_block_use(mut cfg, h, mut rng, 1u32, 0i32, x, y, z, face, hand)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Config, schema, and `.bcfg` persistence tests
+// ---------------------------------------------------------------------------
+
+test "config_defaults_parsers_schema_and_persistence" {
+    let def: Config = config_default()
+    assert !def.require_hoe
+    assert def.harvest_in_radius
+    assert def.hunger_level == .None
+    assert def.experience_type == .None
+    assert !def.has_user_been_warned_for_not_using_hoe
+    assert !def.show_server_warning
+
+    assert exhaustion_for(.None) == 0.0f32
+    assert exhaustion_for(.Low) == 0.004f32
+    assert exhaustion_for(.Normal) == 0.008f32
+    assert exhaustion_for(.High) == 0.016f32
+
+    assert parse_bool_strict("  TrUe \n") == .Some(true)
+    assert parse_bool_strict("FALSE") == .Some(false)
+    assert parse_bool_strict("1") is .None
+    assert parse_bool_strict("yes") is .None
+    assert parse_bool_strict("") is .None
+
+    assert parse_hunger_level(" low ") == .Some(.Low)
+    assert parse_hunger_level("NORMAL") == .Some(.Normal)
+    assert parse_hunger_level("High") == .Some(.High)
+    assert parse_hunger_level("extreme") is .None
+
+    assert parse_experience_type("cost") == .Some(.Cost)
+    assert parse_experience_type("REWARD") == .Some(.Reward)
+    assert parse_experience_type("both") is .None
+
+    let long_bytes: Vec<u8> = Vec.filled<u8>(65u64, 32u8)
+    let long_str: str = (try { std.text.from_utf8_slice(long_bytes.view_of())? } catch { std.Malformed { .. } => "" })
+    assert parse_bool_strict(long_str) is .None
+    assert parse_hunger_level(long_str) is .None
+    assert parse_experience_type(long_str) is .None
+
+    assert CONFIG_FIELD_COUNT == 6u64
+    assert CONFIG_VISIBLE_FIELD_COUNT == 4u64
+
+    let c: Config = def
+    assert config_set_field(mut c, "requireHoe", "true")
+    assert config_set_field(mut c, "harvestInRadius", "false")
+    assert config_set_field(mut c, "hungerLevel", "high")
+    assert config_set_field(mut c, "experienceType", "reward")
+    assert config_set_field(mut c, "hasUserBeenWarnedForNotUsingHoe", "true")
+    assert config_set_field(mut c, "showServerWarning", "true")
+    assert !config_set_field(mut c, "hungerLevel", "bogus")
+    assert !config_set_field(mut c, "unknownKey", "true")
+    assert c.hunger_level == .High
+    assert config_get_field(c, "experienceType") == .Some("REWARD")
+    assert config_get_field(c, "missing") is .None
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        config_save(c)
+        let loaded: Config = config_load()
+        assert loaded == c
+
+        // Corrupt values fall back cleanly to defaults without trapping.
+        marrow.Save.cfg_set(CFG_KEY_HUNGER_LEVEL, "!!!corrupt!!!")
+        marrow.Save.cfg_set(CFG_KEY_REQUIRE_HOE, "maybe")
+        let recovered: Config = config_load()
+        assert !recovered.require_hoe
+        assert recovered.hunger_level == .None
+        assert !recovered.harvest_in_radius
+        assert recovered.experience_type == .Reward
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. S2C config-sync codec tests (all 48 combos + corrupt rejection)
+// ---------------------------------------------------------------------------
+
+test "net_config_sync_roundtrip_and_fail_closed" {
+    let hls: [HungerLevel; 4] = [.None, .Low, .Normal, .High]
+    let ets: [ExperienceType; 3] = [.None, .Cost, .Reward]
+    let rh_i: u64 = 0u64
+    while rh_i < 2u64 {
+        let hr_i: u64 = 0u64
+        while hr_i < 2u64 {
+            let hi: u64 = 0u64
+            while hi < 4u64 {
+                let ei: u64 = 0u64
+                while ei < 3u64 {
+                    let src: Config = Config {
+                        require_hoe: rh_i == 1u64
+                        harvest_in_radius: hr_i == 1u64
+                        hunger_level: hls[hi]
+                        experience_type: ets[ei]
+                        has_user_been_warned_for_not_using_hoe: false
+                        show_server_warning: false
+                    }
+                    let pkt: [u8; 8] = encode_config_sync(src)
+                    let .Some(dec) = decode_config_sync(pkt) else {
+                        assert false
+                        return
+                    }
+                    let dst: Config = config_default()
+                    dst.has_user_been_warned_for_not_using_hoe = true
+                    dst.show_server_warning = true
+                    apply_synced_config(mut dst, dec)
+                    assert config_gameplay_eq(src, dst)
+                    // Client-only hidden flags are never overwritten by S2C sync.
+                    assert dst.has_user_been_warned_for_not_using_hoe
+                    assert dst.show_server_warning
+                    ei += 1u64
+                }
+                hi += 1u64
+            }
+            hr_i += 1u64
+        }
+        rh_i += 1u64
+    }
+
+    // Truncated and oversized packets fail closed.
+    let valid: [u8; 8] = encode_config_sync(config_default())
+    let len: u64 = 0u64
+    while len < 8u64 {
+        assert decode_config_sync(valid[0u64..len]) is .None
+        len += 1u64
+    }
+    let over: [u8; 9] = [0x52u8, 0x43u8, 0x48u8, 0x31u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_config_sync(over) is .None
+
+    // Bad magic, bad version, reserved flag bits, bad enum ordinals.
+    let bad: [u8; 8] = valid
+    bad[0u64] = 0x58u8
+    assert decode_config_sync(bad) is .None
+
+    bad = valid
+    bad[4u64] = 2u8
+    assert decode_config_sync(bad) is .None
+
+    let bit: u32 = 2u32
+    while bit < 8u32 {
+        bad = valid
+        bad[5u64] = (1u8 << bit.to_u8())
+        assert decode_config_sync(bad) is .None
+        bit += 1u32
+    }
+
+    bad = valid
+    bad[6u64] = 4u8
+    assert decode_config_sync(bad) is .None
+    bad[6u64] = 255u8
+    assert decode_config_sync(bad) is .None
+
+    bad = valid
+    bad[7u64] = 3u8
+    assert decode_config_sync(bad) is .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. Tags, hoe tiers, and exact upstream radius offsets
+// ---------------------------------------------------------------------------
+
+test "tags_hoe_tiers_and_radius_offsets" {
+    let h: CachedHashes = cached_hashes_new()
+    assert hoe_tier_from_flags(true, true, true, true, true) == .High
+    assert hoe_tier_from_flags(false, true, true, true, false) == .Mid
+    assert hoe_tier_from_flags(false, false, true, true, false) == .Low
+    assert hoe_tier_from_flags(false, false, false, true, false) == .Untiered
+    assert hoe_tier_from_flags(false, false, false, false, true) == .Untiered
+    assert hoe_tier_from_flags(false, false, false, false, false) == .None
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let wood: u64 = marrow.channel_hash("minecraft:wooden_hoe")
+    let iron: u64 = marrow.channel_hash("minecraft:iron_hoe")
+    let diamond: u64 = marrow.channel_hash("minecraft:diamond_hoe")
+    let netherite: u64 = marrow.channel_hash("minecraft:netherite_hoe")
+    let stick: u64 = marrow.channel_hash("minecraft:stick")
+    let cocoa: u64 = marrow.channel_hash("minecraft:cocoa")
+    let tomato: u64 = marrow.channel_hash("farmersdelight:tomatoes")
+
+    marrow.sim_add_tag(sim, h.tag_vanilla_hoes, resource.key_from_bits(wood))
+    marrow.sim_add_tag(sim, h.tag_low_tier_hoes, resource.key_from_bits(iron))
+    marrow.sim_add_tag(sim, h.tag_mid_tier_hoes, resource.key_from_bits(diamond))
+    marrow.sim_add_tag(sim, h.tag_high_tier_hoes, resource.key_from_bits(netherite))
+    marrow.sim_add_tag(sim, h.tag_hoe_never_required, resource.key_from_bits(cocoa))
+    marrow.sim_add_tag(sim, h.tag_radius_blacklist, resource.key_from_bits(cocoa))
+    marrow.sim_add_tag(sim, h.tag_blacklist, resource.key_from_bits(tomato))
+
+    provide { marrow.SimHost(sim) } {
+        assert classify_hoe_tier(h, 0u64, true) == .None
+        assert classify_hoe_tier(h, h.item_air, true) == .None
+        assert classify_hoe_tier(h, wood, false) == .Untiered
+        assert classify_hoe_tier(h, iron, false) == .Low
+        assert classify_hoe_tier(h, diamond, false) == .Mid
+        assert classify_hoe_tier(h, netherite, false) == .High
+        assert classify_hoe_tier(h, stick, false) == .None
+        assert classify_hoe_tier(h, stick, true) == .Untiered
+        assert is_block_blacklisted(h, tomato)
+        assert !is_block_blacklisted(h, cocoa)
+        assert is_block_hoe_never_required(h, cocoa)
+        assert is_block_radius_blacklisted(h, cocoa)
+    }
+
+    let out: [(i32, i32); 12] = [(0i32, 0i32); 12]
+    assert radius_offsets(.None, mut out) == 0u64
+    assert radius_offsets(.Untiered, mut out) == 0u64
+
+    // Low tier: exact N, E, S, W order.
+    assert radius_offsets(.Low, mut out) == 4u64
+    assert out[0u64] == (0i32, -1i32)
+    assert out[1u64] == (1i32, 0i32)
+    assert out[2u64] == (0i32, 1i32)
+    assert out[3u64] == (-1i32, 0i32)
+
+    // Mid tier: 8 unique neighbors in [-1, 1]^2 \ {(0, 0)}.
+    let nm: u64 = radius_offsets(.Mid, mut out)
+    assert nm == 8u64
+    let i: u64 = 0u64
+    while i < nm {
+        let (dx, dz): (i32, i32) = out[i]
+        assert dx != 0i32 || dz != 0i32
+        assert dx >= -1i32 && dx <= 1i32 && dz >= -1i32 && dz <= 1i32
+        let j: u64 = i + 1u64
+        while j < nm {
+            assert out[i] != out[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // High tier: 12 unique neighbors with 1 <= |dx| + |dz| <= 2 (diamond, not 5x5 square).
+    let nh: u64 = radius_offsets(.High, mut out)
+    assert nh == 12u64
+    i = 0u64
+    while i < nh {
+        let (dx, dz): (i32, i32) = out[i]
+        let ax: i32 = if dx < 0i32 { -dx } else { dx }
+        let az: i32 = if dz < 0i32 { -dz } else { dz }
+        assert ax + az >= 1i32 && ax + az <= 2i32
+        let j: u64 = i + 1u64
+        while j < nh {
+            assert out[i] != out[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Blockstate parser & property-preserving replant formatter
+// ---------------------------------------------------------------------------
+
+test "blockstate_parse_and_preserve_properties" {
+    assert blockstate_base_hash("minecraft:cocoa[age=2,facing=north]") == marrow.channel_hash("minecraft:cocoa")
+    assert blockstate_base_hash("minecraft:sugar_cane") == marrow.channel_hash("minecraft:sugar_cane")
+    assert blockstate_base_hash("") == 0u64
+    assert blockstate_base_hash("nocolon") == 0u64
+    assert blockstate_base_hash("minecraft:") == 0u64
+    assert blockstate_base_hash("minecraft:wheat[age=7") == 0u64
+    assert blockstate_base_hash("a:b:c") == 0u64
+
+    assert blockstate_get_u16_prop("minecraft:wheat[age=7]", "age") == .Some(7u16)
+    assert blockstate_get_u16_prop("minecraft:cocoa[age=2,facing=west]", "age") == .Some(2u16)
+    assert blockstate_get_u16_prop("minecraft:cocoa[age=2,facing=west]", "facing") is .None
+    assert blockstate_get_u16_prop("mod:crop[ropelogged=true,growth=15]", "growth") == .Some(15u16)
+    assert blockstate_get_u16_prop("mod:crop[age=99999]", "age") is .None
+    assert blockstate_get_u16_prop("mod:crop[age=]", "age") is .None
+
+    let buf: [u8; 128] = [0u8; 128]
+    let n1: u64 = blockstate_with_prop_zero("minecraft:cocoa[age=2,facing=north]", "age", mut buf)
+    let s1: str = try { std.text.from_utf8_slice(buf[0u64..n1])? } catch { std.Malformed { .. } => "" }
+    assert s1 == "minecraft:cocoa[age=0,facing=north]"
+
+    let n2: u64 = blockstate_with_prop_zero("mod:vine_crop[facing=east,age=15,ropelogged=true]", "age", mut buf)
+    let s2: str = try { std.text.from_utf8_slice(buf[0u64..n2])? } catch { std.Malformed { .. } => "" }
+    assert s2 == "mod:vine_crop[facing=east,age=0,ropelogged=true]"
+
+    let tiny: [u8; 4] = [0u8; 4]
+    assert blockstate_with_prop_zero("minecraft:wheat[age=7]", "age", mut tiny) == 0u64
+    assert blockstate_with_prop_zero("minecraft:cocoa[age=2,facing=north]", "facing", mut buf) == 0u64
+    assert blockstate_with_prop_zero("minecraft:stone", "age", mut buf) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. Localization and placeholder formatting
+// ---------------------------------------------------------------------------
+
+test "i18n_lookup_fallback_and_warning_format" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let k_title: u64 = marrow.channel_hash("config.rightclickharvest.title")
+    let k_bad: u64 = marrow.channel_hash("config.rightclickharvest.bad")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.locale.insert(k_title, std.bytes.of_str("RCH Konfiguration"))
+        let bad: Vec<u8> = Vec.new<u8>()
+        bad.push(0xFFu8)
+        bad.push(0xFEu8)
+        st.locale.insert(k_bad, move bad)
+    })
+    provide { marrow.SimHost(sim) } {
+        assert tr("config.rightclickharvest.title", "Fallback") == "RCH Konfiguration"
+        assert tr("config.rightclickharvest.missing", "Fallback") == "Fallback"
+        assert tr("config.rightclickharvest.bad", "Safe") == "Safe"
+        assert tr_hunger(.High) == "High"
+        assert tr_exp(.Reward) == "Reward XP"
+    }
+
+    let plain: str = format_hoe_warning("set %s to %s!", "Require Hoe", false)
+    assert plain == "set Require Hoe to false!"
+    let styled: str = format_hoe_warning("set %s to %s!", "Require Hoe", true)
+    assert styled == "set §aRequire Hoe§r to §afalse§r!"
+    assert format_two_placeholders("no markers", "a", "b") == "no markers"
+    assert format_two_placeholders("%s %s %s", "1", "2") == "1 2 %s"
+}
+
+// ---------------------------------------------------------------------------
+// 7. Upstream GameTest parity: CropsTestSuite, StatsTestSuite, Cocoa, Tall, Config
+// ---------------------------------------------------------------------------
+
+test "harvest_crops_radius_tiers_and_stats" {
+    let tiers: [(str, HoeTier, u32); 4] = [
+        ("minecraft:wooden_hoe", .Untiered, 1u32),
+        ("minecraft:iron_hoe", .Low, 5u32),
+        ("minecraft:diamond_hoe", .Mid, 9u32),
+        ("minecraft:netherite_hoe", .High, 13u32),
+    ]
+    let wheat_h: u64 = marrow.channel_hash("minecraft:wheat")
+    let seed_h: u64 = marrow.channel_hash("minecraft:wheat_seeds")
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (hoe_id, tier, expected): (str, HoeTier, u32) = tiers[i]
+        let w: FakeWorld = fw_new()
+        fw_register_wheat(mut w)
+        fw_fill_wheat_grid(mut w, 4i32, 2i32, 4i32, 3i32, 17u32) // 7x7 = 49 mature wheat
+        fw_equip_hoe(mut w, hoe_id, tier, 100u32, 100u32)
+        let s = std.sync.Shared.new_mutex<FakeWorld>(move w)
+        let cfg: Config = config_default()
+        let rng: u64 = 12345u64
+        let out: HarvestOutcome = run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN)
+        assert out == .Success
+        std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+            assert fw_count_state(fw, 10u32) == expected
+            assert fw_count_state(fw, 17u32) == 49u32 - expected
+            assert fw.held_durability == 100u32 - expected
+            assert fw.swings == 1u32
+            assert fw.after_events.len() == expected.to_u64()
+            assert fw.spawn_after_break_calls == expected
+            assert fw.sounds.len() == expected.to_u64()
+            assert fw.sounds[0u64] == fw.hashes.sound_crop_planted
+            // Each wheat drops 1 wheat + (2 - 1 replant) = 1 seed.
+            assert fw_drop_total(fw, wheat_h) == expected.to_i64()
+            assert fw_drop_total(fw, seed_h) == expected.to_i64()
+            // StatsTestSuite assertions.
+            assert fw_stat_total(fw, STAT_BLOCK_MINED, wheat_h) == expected.to_i32()
+            assert fw_stat_total(fw, STAT_ITEM_USED, marrow.channel_hash(hoe_id)) == expected.to_i32()
+            assert fw_stat_total(fw, STAT_ITEM_USED, seed_h) == expected.to_i32()
+            // Center is harvested last (after neighbors).
+            let last: HarvestContext = fw.after_events[fw.after_events.len() - 1u64]
+            assert last.x == 4i32 && last.z == 4i32
+            if tier == .High {
+                // Corners (6, 6) and (6, 5) have Manhattan distance > 2 and must stay mature.
+                assert fw_get_state(fw, 0i32, 6i32, 2i32, 6i32) == 17u32
+                assert fw_get_state(fw, 0i32, 6i32, 2i32, 5i32) == 17u32
+                assert fw_get_state(fw, 0i32, 6i32, 2i32, 4i32) == 10u32
+                assert fw_get_state(fw, 0i32, 5i32, 2i32, 5i32) == 10u32
+            }
+            if tier == .Low {
+                // Diagonals stay mature on low-tier cardinal cross.
+                assert fw_get_state(fw, 0i32, 5i32, 2i32, 5i32) == 17u32
+                assert fw_get_state(fw, 0i32, 4i32, 2i32, 3i32) == 10u32
+            }
+        })
+        std.sync.Shared.release_mutex<FakeWorld>(move s)
+        i += 1u64
+    }
+}
+
+test "harvest_cocoa_nether_wart_modded_and_non_crops" {
+    let w: FakeWorld = fw_new()
+    let cocoa_b: u64 = marrow.channel_hash("minecraft:cocoa")
+    let cocoa_i: u64 = marrow.channel_hash("minecraft:cocoa_beans")
+    let wart_h: u64 = marrow.channel_hash("minecraft:nether_wart")
+    let torch_h: u64 = marrow.channel_hash("minecraft:torchflower_crop")
+    let tomato_h: u64 = marrow.channel_hash("farmersdelight:tomatoes")
+    let mod_b: u64 = marrow.channel_hash("mod:rope_crop")
+    let mod_s: u64 = marrow.channel_hash("mod:rope_seeds")
+
+    // Cocoa facing=north: 20 = age 0, 22 = age 2.
+    w.plants.push(PlantInfo {
+        kind: .Cocoa, state_id: 20u32, age: 0u16, max_age: 2u16, is_mature: false,
+        replant_state_id: 20u32, block_hash: cocoa_b, clone_item_hash: cocoa_i, block_item_hash: cocoa_i,
+    })
+    w.plants.push(PlantInfo {
+        kind: .Cocoa, state_id: 22u32, age: 2u16, max_age: 2u16, is_mature: true,
+        replant_state_id: 20u32, block_hash: cocoa_b, clone_item_hash: cocoa_i, block_item_hash: cocoa_i,
+    })
+    w.loot.push(LootEntry { state_id: 22u32, item_hash: cocoa_i, base_count: 3i64, fortune_bonus: 0i64 })
+    w.tags.push(TagEntry {
+        block_hash: cocoa_b,
+        flags: BlockTagFlags { blacklisted: false, hoe_never_required: true, radius_blacklisted: true },
+    })
+
+    // Nether wart: 30 = age 0, 33 = age 3.
+    w.plants.push(PlantInfo {
+        kind: .NetherWart, state_id: 30u32, age: 0u16, max_age: 3u16, is_mature: false,
+        replant_state_id: 30u32, block_hash: wart_h, clone_item_hash: wart_h, block_item_hash: wart_h,
+    })
+    w.plants.push(PlantInfo {
+        kind: .NetherWart, state_id: 33u32, age: 3u16, max_age: 3u16, is_mature: true,
+        replant_state_id: 30u32, block_hash: wart_h, clone_item_hash: wart_h, block_item_hash: wart_h,
+    })
+    w.loot.push(LootEntry { state_id: 33u32, item_hash: wart_h, base_count: 3i64, fortune_bonus: 1i64 })
+
+    // Torchflower crop at age=1 (max_age=2, never mature).
+    w.plants.push(PlantInfo {
+        kind: .Crop, state_id: 41u32, age: 1u16, max_age: 2u16, is_mature: false,
+        replant_state_id: 40u32, block_hash: torch_h, clone_item_hash: torch_h, block_item_hash: torch_h,
+    })
+    // Blacklisted Farmer's Delight tomatoes.
+    w.plants.push(PlantInfo {
+        kind: .Crop, state_id: 53u32, age: 3u16, max_age: 3u16, is_mature: true,
+        replant_state_id: 50u32, block_hash: tomato_h, clone_item_hash: tomato_h, block_item_hash: tomato_h,
+    })
+    w.tags.push(TagEntry {
+        block_hash: tomato_h,
+        flags: BlockTagFlags { blacklisted: true, hoe_never_required: false, radius_blacklisted: false },
+    })
+    // Modded crop preserving ropelogged=true (60 = age=0,ropelogged=true; 65 = age=5,ropelogged=true).
+    w.plants.push(PlantInfo {
+        kind: .Crop, state_id: 65u32, age: 5u16, max_age: 5u16, is_mature: true,
+        replant_state_id: 60u32, block_hash: mod_b, clone_item_hash: mod_s, block_item_hash: mod_s,
+    })
+    w.loot.push(LootEntry { state_id: 65u32, item_hash: mod_s, base_count: 1i64, fortune_bonus: 0i64 })
+
+    fw_set_state(mut w, 0i32, 0i32, 1i32, 0i32, 22u32)
+    fw_set_state(mut w, 0i32, 1i32, 1i32, 0i32, 22u32)
+    fw_set_state(mut w, 0i32, 10i32, 1i32, 0i32, 33u32)
+    fw_set_state(mut w, 0i32, 20i32, 1i32, 0i32, 41u32)
+    fw_set_state(mut w, 0i32, 30i32, 1i32, 0i32, 53u32)
+    fw_set_state(mut w, 0i32, 40i32, 1i32, 0i32, 65u32)
+
+    let s = std.sync.Shared.new_mutex<FakeWorld>(move w)
+    defer std.sync.Shared.release_mutex<FakeWorld>(move s)
+    let cfg: Config = config_default()
+    cfg.require_hoe = true
+    let rng: u64 = 7u64
+
+    // Cocoa works with empty hand even when requireHoe = true, and does not warn.
+    assert run_fw(s, mut cfg, mut rng, 0i32, 1i32, 0i32, 2u8, HAND_MAIN) == .Success
+    // Equip netherite hoe with Fortune III and click second cocoa: does not radius-harvest.
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_get_state(fw, 0i32, 0i32, 1i32, 0i32) == 20u32
+        assert fw_drop_total(fw, cocoa_i) == 2i64
+        assert fw.warnings_sent == 0u32
+        assert fw_stat_total(fw, STAT_ITEM_USED, fw.hashes.item_air) == 0i32
+        fw_set_state(mut fw, 0i32, 0i32, 1i32, 0i32, 22u32)
+        fw_equip_hoe(mut fw, "minecraft:netherite_hoe", .High, 50u32, 50u32)
+        fw.held_fortune = 3i64
+    })
+    assert run_fw(s, mut cfg, mut rng, 1i32, 1i32, 0i32, 2u8, HAND_MAIN) == .Success
+    // Nether wart with Fortune III -> 3 + 3 - 1 = 5, plays nether_wart.plant sound.
+    assert run_fw(s, mut cfg, mut rng, 10i32, 1i32, 0i32, 2u8, HAND_MAIN) == .Success
+    // Torchflower crop (age 1 < max 2) and blacklisted tomato pass.
+    assert run_fw(s, mut cfg, mut rng, 20i32, 1i32, 0i32, 2u8, HAND_MAIN) == .Pass
+    assert run_fw(s, mut cfg, mut rng, 30i32, 1i32, 0i32, 2u8, HAND_MAIN) == .Pass
+    // Modded crop drops 1 seed - 1 replant = 0 dropped seeds (no dupe, no empty drop), keeps ropelogged=true state 60.
+    assert run_fw(s, mut cfg, mut rng, 40i32, 1i32, 0i32, 2u8, HAND_MAIN) == .Success
+
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_get_state(fw, 0i32, 0i32, 1i32, 0i32) == 22u32
+        assert fw_get_state(fw, 0i32, 1i32, 1i32, 0i32) == 20u32
+        assert fw_get_state(fw, 0i32, 10i32, 1i32, 0i32) == 30u32
+        assert fw_drop_total(fw, wart_h) == 5i64
+        assert fw.sounds[2u64] == fw.hashes.sound_nether_wart_planted
+        assert fw_get_state(fw, 0i32, 20i32, 1i32, 0i32) == 41u32
+        assert fw_get_state(fw, 0i32, 30i32, 1i32, 0i32) == 53u32
+        assert fw_get_state(fw, 0i32, 40i32, 1i32, 0i32) == 60u32
+        assert fw_drop_total(fw, mod_s) == 0i64
+    })
+}
+
+test "harvest_tall_plants_sugar_cane_and_cactus" {
+    let w: FakeWorld = fw_new()
+    let cane_h: u64 = w.hashes.item_sugar_cane
+    let cac_h: u64 = w.hashes.item_cactus
+    w.plants.push(PlantInfo {
+        kind: .SugarCane, state_id: 70u32, age: 0u16, max_age: 15u16, is_mature: false,
+        replant_state_id: 0u32, block_hash: cane_h, clone_item_hash: cane_h, block_item_hash: cane_h,
+    })
+    w.plants.push(PlantInfo {
+        kind: .Cactus, state_id: 80u32, age: 0u16, max_age: 15u16, is_mature: false,
+        replant_state_id: 0u32, block_hash: cac_h, clone_item_hash: cac_h, block_item_hash: cac_h,
+    })
+    w.loot.push(LootEntry { state_id: 70u32, item_hash: cane_h, base_count: 1i64, fortune_bonus: 0i64 })
+    w.loot.push(LootEntry { state_id: 80u32, item_hash: cac_h, base_count: 1i64, fortune_bonus: 0i64 })
+
+    // 3-tall sugar cane at (2, 1..=3, 1), 1-tall at (5, 1, 1), 3-tall cactus at (8, 1..=3, 1).
+    fw_set_state(mut w, 0i32, 2i32, 1i32, 1i32, 70u32)
+    fw_set_state(mut w, 0i32, 2i32, 2i32, 1i32, 70u32)
+    fw_set_state(mut w, 0i32, 2i32, 3i32, 1i32, 70u32)
+    fw_set_state(mut w, 0i32, 5i32, 1i32, 1i32, 70u32)
+    fw_set_state(mut w, 0i32, 8i32, 1i32, 1i32, 80u32)
+    fw_set_state(mut w, 0i32, 8i32, 2i32, 1i32, 80u32)
+    fw_set_state(mut w, 0i32, 8i32, 3i32, 1i32, 80u32)
+    // Holding sugar cane and clicking UP passes so player can stack-place.
+    w.player.held_item_hash = cane_h
+    w.player.held_empty = false
+
+    let s = std.sync.Shared.new_mutex<FakeWorld>(move w)
+    defer std.sync.Shared.release_mutex<FakeWorld>(move s)
+    let cfg: Config = config_default()
+    let rng: u64 = 99u64
+
+    assert run_fw(s, mut cfg, mut rng, 2i32, 3i32, 1i32, FACE_UP, HAND_MAIN) == .Pass
+    // Clicking side (NORTH=2) of bottom block harvests y=2 and cascades y=3, leaving y=1.
+    assert run_fw(s, mut cfg, mut rng, 2i32, 1i32, 1i32, 2u8, HAND_MAIN) == .Success
+    // 1-tall sugar cane is ignored.
+    assert run_fw(s, mut cfg, mut rng, 5i32, 1i32, 1i32, 2u8, HAND_MAIN) == .Pass
+    // Holding sugar cane while clicking UP on cactus STILL harvests cactus (not matching item).
+    assert run_fw(s, mut cfg, mut rng, 8i32, 3i32, 1i32, FACE_UP, HAND_MAIN) == .Success
+
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_get_state(fw, 0i32, 2i32, 1i32, 1i32) == 70u32
+        assert fw_get_state(fw, 0i32, 2i32, 2i32, 1i32) == 0u32
+        assert fw_get_state(fw, 0i32, 2i32, 3i32, 1i32) == 0u32
+        assert fw_drop_total(fw, cane_h) == 2i64
+        assert fw_get_state(fw, 0i32, 5i32, 1i32, 1i32) == 70u32
+        assert fw_get_state(fw, 0i32, 8i32, 1i32, 1i32) == 80u32
+        assert fw_get_state(fw, 0i32, 8i32, 2i32, 1i32) == 0u32
+        assert fw_get_state(fw, 0i32, 8i32, 3i32, 1i32) == 0u32
+        assert fw_drop_total(fw, cac_h) == 2i64
+        // No replant ITEM_USED stat awarded for cactus.
+        assert fw_stat_total(fw, STAT_ITEM_USED, cac_h) == 0i32
+    })
+}
+
+test "harvest_config_gates_warnings_mid_radius_break_and_protection" {
+    let w: FakeWorld = fw_new()
+    fw_register_wheat(mut w)
+    fw_fill_wheat_grid(mut w, 4i32, 2i32, 4i32, 2i32, 17u32)
+    fw_set_state(mut w, 0i32, 20i32, 2i32, 20i32, 13u32) // immature wheat
+    let s = std.sync.Shared.new_mutex<FakeWorld>(move w)
+    defer std.sync.Shared.release_mutex<FakeWorld>(move s)
+
+    let cfg: Config = config_default()
+    cfg.require_hoe = true
+    let rng: u64 = 42u64
+
+    // Immature crop with empty hand does NOT trigger warning.
+    assert run_fw(s, mut cfg, mut rng, 20i32, 2i32, 20i32, 2u8, HAND_MAIN) == .Pass
+    assert !cfg.has_user_been_warned_for_not_using_hoe
+
+    // Holding a non-hoe (stick) does NOT trigger warning.
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.held_item_hash = marrow.channel_hash("minecraft:stick")
+        fw.player.held_empty = false
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+    assert !cfg.has_user_been_warned_for_not_using_hoe
+
+    // Empty hand on mature wheat triggers warning exactly once.
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.held_item_hash = 0u64
+        fw.player.held_empty = true
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+    assert cfg.has_user_been_warned_for_not_using_hoe
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw.warnings_sent == 1u32
+        assert fw.warned_saves == 1u32
+    })
+
+    // 1-durability netherite hoe with requireHoe = true stops after 1 block (zero exploit!).
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw_equip_hoe(mut fw, "minecraft:netherite_hoe", .High, 1u32, 2031u32)
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Success
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_count_state(fw, 10u32) == 1u32
+        assert fw.tool_breaks == 1u32
+        assert fw.player.held_empty
+    })
+
+    // Spectator, crouching, offhand, hunger=0, xp<2, mayInteract=false, and vetoed.
+    cfg.require_hoe = false
+    cfg.harvest_in_radius = false
+    cfg.hunger_level = .Normal
+    cfg.experience_type = .Cost
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.game_mode = marrow.GAME_MODE_SPECTATOR
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.game_mode = marrow.GAME_MODE_SURVIVAL
+        fw.player.crouching = true
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.crouching = false
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_OFF) == .Pass
+
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.food_level = 0u32
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.food_level = 10u32
+        fw.player.xp_level = 1i32
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+
+    // Vetoed break/place returns .Fail without mutating block or adding exhaustion.
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.player.xp_level = 2i32
+        fw.vetoed.push(PosKey { dim: 0i32, x: 4i32, y: 2i32, z: 4i32 })
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Fail
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_get_state(fw, 0i32, 4i32, 2i32, 4i32) == 17u32
+        assert fw.exhaustion == 0.0f32
+        fw.vetoed.clear()
+        fw.denied.push(PosKey { dim: 0i32, x: 4i32, y: 2i32, z: 4i32 })
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+
+    // Allowed: harvestInRadius = false with netherite hoe harvests only center and adds 0.008 exhaustion.
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw.denied.clear()
+        fw_equip_hoe(mut fw, "minecraft:netherite_hoe", .High, 10u32, 10u32)
+        fw.block_drops_rule = false
+        fw.drops.clear()
+    })
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Success
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_get_state(fw, 0i32, 4i32, 2i32, 4i32) == 10u32
+        assert fw_count_state(fw, 10u32) == 2u32
+        assert fw.exhaustion == 0.008f32
+        assert fw.drops.len() == 0u64 // block_drops = false respected
+        assert fw.xp_delta_total <= 0i32 && fw.xp_delta_total >= -2i32
+        // Creative bypasses food=0, xp=0, durability loss, and exhaustion.
+        fw.player.game_mode = marrow.GAME_MODE_CREATIVE
+        fw.player.instabuild = true
+        fw.player.food_level = 0u32
+        fw.player.xp_level = 0i32
+        fw.held_durability = 5u32
+        fw.exhaustion = 0.0f32
+    })
+    cfg.experience_type = .Reward
+    assert run_fw(s, mut cfg, mut rng, 5i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Success
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw.held_durability == 5u32
+        assert fw.exhaustion == 0.0f32
+    })
+
+    // Extreme i32 coordinates never overflow during radius harvest.
+    cfg.harvest_in_radius = true
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        fw_set_state(mut fw, 0i32, 2147483647i32, 2i32, -2147483648i32, 17u32)
+    })
+    assert run_fw(s, mut cfg, mut rng, 2147483647i32, 2i32, -2147483648i32, 2u8, HAND_MAIN) == .Success
+}
+
+// ---------------------------------------------------------------------------
+// 8. Randomized conservation & XP sampling property tests
+// ---------------------------------------------------------------------------
+
+test "property_replant_seed_conservation_and_xp_sampling" {
+    let rng: u64 = 0xCAFE_BABE_1234_5678u64
+    let air: u64 = marrow.channel_hash("minecraft:air")
+    let seed: u64 = marrow.channel_hash("minecraft:wheat_seeds")
+    let wheat: u64 = marrow.channel_hash("minecraft:wheat")
+    let extra: u64 = marrow.channel_hash("minecraft:poisonous_potato")
+    let pool: [u64; 3] = [seed, wheat, extra]
+
+    let trial: u32 = 0u32
+    while trial < 500u32 {
+        let n: u64 = (splitmix64_next(mut rng) % 6u64)
+        let ih: [u64; 6] = [0u64; 6]
+        let before: [i64; 6] = [0i64; 6]
+        let after: [i64; 6] = [0i64; 6]
+        let has_seed: bool = false
+        let sum_before: i64 = 0i64
+        let i: u64 = 0u64
+        while i < n {
+            let pick: u64 = splitmix64_next(mut rng) % 3u64
+            let c: i64 = (splitmix64_next(mut rng) % 5u64).to_i64()
+            ih[i] = pool[pick]
+            before[i] = c
+            after[i] = c
+            if ih[i] == seed && c > 0i64 {
+                has_seed = true
+            }
+            sum_before += c
+            i += 1u64
+        }
+        let remove: bool = (splitmix64_next(mut rng) & 1u64) == 1u64
+        let removed: bool = subtract_replant_drop(ih[0u64..n], mut after, seed, air, remove)
+        assert removed == (remove && has_seed)
+        let sum_after: i64 = 0i64
+        i = 0u64
+        while i < n {
+            assert after[i] >= 0i64
+            if ih[i] != seed {
+                assert after[i] == before[i]
+            }
+            sum_after += after[i]
+            i += 1u64
+        }
+        let expected_diff: i64 = if removed { 1i64 } else { 0i64 }
+        assert sum_before - sum_after == expected_diff
+        trial += 1u32
+    }
+
+    // XP sampling covers 0, 1, 2 evenly and respects sign.
+    let seen: [u32; 3] = [0u32; 3]
+    let k: u32 = 0u32
+    while k < 300u32 {
+        let r: i32 = sample_xp_delta(.Reward, mut rng)
+        assert r >= 0i32 && r <= 2i32
+        seen[r.to_u64()] += 1u32
+        let c: i32 = sample_xp_delta(.Cost, mut rng)
+        assert c <= 0i32 && c >= -2i32
+        assert sample_xp_delta(.None, mut rng) == 0i32
+        k += 1u32
+    }
+    assert seen[0u64] > 40u32 && seen[1u64] > 40u32 && seen[2u64] > 40u32
+}
+
+// ---------------------------------------------------------------------------
+// 9. Commands, permissions, config screen layout, and `SimHost` hook lifecycle
+// ---------------------------------------------------------------------------
+
+test "commands_parsing_and_permission_enforcement" {
+    assert !starts_with_rch_command("rightclickharvest2 status")
+    assert !starts_with_rch_command("/give @p wheat")
+    assert starts_with_rch_command("rightclickharvest")
+    assert starts_with_rch_command("/RightClickHarvest config")
+
+    assert parse_command("rightclickharvest") is .OpenConfig
+    assert parse_command("/rightclickharvest config") is .OpenConfig
+    assert parse_command("rightclickharvest config extra") is .Invalid { .. }
+    assert parse_command("rightclickharvest status") is .Status
+    assert parse_command("rightclickharvest reload") is .Reload
+    assert parse_command("rightclickharvest reset") is .Reset
+    assert parse_command("rightclickharvest set requireHoe") is .Invalid { .. }
+    assert parse_command("rightclickharvest set a b c") is .Invalid { .. }
+
+    let huge: Vec<u8> = std.bytes.of_str("rightclickharvest ")
+    let p: u64 = 0u64
+    while p < 260u64 {
+        huge.push(97u8)
+        p += 1u64
+    }
+    let huge_s: str = try { std.text.from_utf8_slice(huge.view_of())? } catch { std.Malformed { .. } => "" }
+    assert parse_command(huge_s) is .Invalid { .. }
+
+    let cfg: Config = config_default()
+    // Non-op (0 and 1) can read, cannot write.
+    let r_st: CommandResult = eval_server_command(mut cfg, "rightclickharvest status", 0u8)
+    assert r_st.handled && !r_st.denied
+    let r_get: CommandResult = eval_server_command(mut cfg, "rightclickharvest get requireHoe", 0u8)
+    assert r_get.handled && !r_get.denied && r_get.message.contains("false")
+
+    let r_d0: CommandResult = eval_server_command(mut cfg, "rightclickharvest set requireHoe true", 0u8)
+    assert r_d0.handled && r_d0.denied && !r_d0.changed && !cfg.require_hoe
+    let r_d1: CommandResult = eval_server_command(mut cfg, "rightclickharvest reload", 1u8)
+    assert r_d1.handled && r_d1.denied && !r_d1.reload_requested
+    let r_d2: CommandResult = eval_server_command(mut cfg, "rightclickharvest reset", 1u8)
+    assert r_d2.handled && r_d2.denied && !r_d2.changed
+
+    // Op (perm >= 2) can set, reload, and reset.
+    let r_ok: CommandResult = eval_server_command(mut cfg, "rightclickharvest set requireHoe true", 2u8)
+    assert r_ok.handled && !r_ok.denied && r_ok.changed && cfg.require_hoe
+    let r_bad: CommandResult = eval_server_command(mut cfg, "rightclickharvest set hungerLevel nope", 4u8)
+    assert r_bad.handled && !r_bad.changed && cfg.hunger_level == .None
+    let r_rst: CommandResult = eval_server_command(mut cfg, "rightclickharvest reset", 2u8)
+    assert r_rst.handled && r_rst.changed && !cfg.require_hoe
+}
+
+priv fn assert_rect_inside(inner: marrow.Rect, outer: marrow.Rect) {
+    assert inner.x == std.f32.round(inner.x)
+    assert inner.y == std.f32.round(inner.y)
+    assert inner.w == std.f32.round(inner.w)
+    assert inner.h == std.f32.round(inner.h)
+    assert inner.w > 0.0f32 && inner.h > 0.0f32
+    assert inner.x >= outer.x && inner.y >= outer.y
+    assert inner.x + inner.w <= outer.x + outer.w
+    assert inner.y + inner.h <= outer.y + outer.h
+}
+
+test "config_screen_layout_and_simhost_lifecycle" {
+    // 1280x720@2, 3440x1440@3, 1280x720@4.
+    let vps: [(f32, f32); 3] = [(640.0f32, 360.0f32), (1146.0f32, 480.0f32), (320.0f32, 180.0f32)]
+    let vi: u64 = 0u64
+    while vi < 3u64 {
+        let (vw, vh): (f32, f32) = vps[vi]
+        let lay: ConfigScreenLayout = compute_config_layout(vw, vh)
+        assert_rect_inside(lay.panel, marrow.rect(0.0f32, 0.0f32, vw, vh))
+        assert_rect_inside(lay.well, lay.panel)
+        assert_rect_inside(lay.row_require_hoe, lay.well)
+        assert_rect_inside(lay.row_exp, lay.well)
+        assert_rect_inside(lay.btn_hunger, lay.row_hunger)
+        assert_rect_inside(lay.btn_exp, lay.row_exp)
+        assert_rect_inside(lay.btn_discord, lay.panel)
+        assert_rect_inside(lay.btn_done, lay.panel)
+        assert lay.well.y + lay.well.h <= lay.btn_discord.y
+        assert lay.btn_discord.y + lay.btn_discord.h <= lay.btn_done.y
+        vi += 1u64
+    }
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _eid = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.viewport_w = 640i32
+        st.viewport_h = 360i32
+    })
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        // Closed: zero HUD draws.
+        on_hud_2d()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.surfaces.len() == 0u64
+        // Simulate ChatScreen open when `/rightclickharvest config` is submitted.
+        st.gui_screen_open = true
+        st.gui_screen_id = 0u32
+    })
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, ..marrow.event_context_empty() })
+    marrow.sim_set_command_text(sim, "rightclickharvest config")
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        // While ChatScreen is still open, do not draw over it.
+        on_hud_2d()
+    }
+    assert marrow.sim_event_cancelled(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.surfaces.len() == 0u64
+        // ChatScreen closes.
+        st.gui_screen_open = false
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+        on_hud_2d()
+    }
+    // Every emitted surface must be sharp (radius_px == 0) and integer-snapped.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.surfaces.len() > 0u64
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            assert style.radius_px == 0u8
+            assert r.x == std.f32.round(r.x) && r.y == std.f32.round(r.y)
+            assert r.w == std.f32.round(r.w) && r.h == std.f32.round(r.h)
+            i += 1u64
+        }
+    })
+
+    // Toggle requireHoe, cycle hungerLevel -> LOW, cycle experienceType -> COST, click Done.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "rch.cfg.require_hoe")
+    marrow.sim_click(sim, "rch.cfg.hunger_level")
+    marrow.sim_click(sim, "rch.cfg.experience_type")
+    marrow.sim_click(sim, "rch.cfg.done")
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        assert !marrow.Ui.gui_screen_open()
+        let saved: Config = config_load()
+        assert saved.require_hoe
+        assert saved.hunger_level == .Low
+        assert saved.experience_type == .Cost
+    }
+
+    // Reopen, edit, press Escape -> draft discarded and closed.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_command_text(sim, "rightclickharvest")
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        assert marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+    }
+    marrow.sim_click(sim, "rch.cfg.require_hoe")
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        assert !marrow.Ui.gui_screen_open()
+        assert config_load().require_hoe
+    }
+
+    // S2C sync rejects corrupt packet and applies valid packet.
+    let ch: u64 = marrow.channel_hash(SYNC_CHANNEL_NAME)
+    let bad_pkt: [u8; 3] = [1u8, 2u8, 3u8]
+    marrow.sim_push_packet(sim, ch, 0u32, bad_pkt)
+    let srv_cfg: Config = config_default()
+    srv_cfg.hunger_level = .High
+    srv_cfg.harvest_in_radius = false
+    let good_pkt: [u8; 8] = encode_config_sync(srv_cfg)
+    marrow.sim_push_packet(sim, ch, 0u32, good_pkt)
+    provide { marrow.SimHost(sim) } {
+        on_net_s2c()
+        let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else {
+            assert false
+            return
+        }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].cfg.hunger_level == .High
+        assert !sl[0u64].cfg.harvest_in_radius
+        assert sl[0u64].remote_synced
+        marrow.state_release<StateAnchor>(move lease)
+    }
+
+    // Server command exec: non-op rejected, op accepted and persisted.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.event_cancelled = false
+    })
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, flags: 0u32, ..marrow.event_context_empty() })
+    marrow.sim_set_command_text(sim, "rightclickharvest set experienceType REWARD")
+    provide { marrow.SimHost(sim) } {
+        on_command_exec()
+        assert config_load().experience_type == .Cost
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, flags: 2u32, ..marrow.event_context_empty() })
+    provide { marrow.SimHost(sim) } {
+        on_command_exec()
+        assert config_load().experience_type == .Reward
+    }
+
+    // on_world_load clears any open session-only config screen and reloads `.bcfg`.
+    marrow.sim_set_command_text(sim, "rightclickharvest config")
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        on_world_load()
+        let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else {
+            assert false
+            return
+        }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].config_open && !sl[0u64].remote_synced
+        assert sl[0u64].cfg.experience_type == .Reward
+        marrow.state_release<StateAnchor>(move lease)
+    }
+
+    // on_block_interact fails closed (no cancel, no fake drops) while blocked on core.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.event_cancelled = false
+    })
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, hand: 0u8, x: 1i32, y: 64i32, z: 1i32, ..marrow.event_context_empty() })
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    assert !marrow.sim_event_cancelled(sim)
+}
+
+// ---------------------------------------------------------------------------
+// 10. Zero-allocation hot-path budget check
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_path_probe() -> bool {
+    let h: CachedHashes = cached_hashes_new()
+    let cfg: Config = config_default()
+    let pkt: [u8; 8] = encode_config_sync(cfg)
+    let .Some(dec) = decode_config_sync(pkt) else { return false }
+    apply_synced_config(mut cfg, dec)
+
+    let offs: [(i32, i32); 12] = [(0i32, 0i32); 12]
+    let n: u64 = radius_offsets(.High, mut offs)
+    if n != 12u64 { return false }
+
+    let bh: u64 = blockstate_base_hash("minecraft:cocoa[age=2,facing=south]")
+    let age: Option<u16> = blockstate_get_u16_prop("minecraft:cocoa[age=2,facing=south]", "age")
+    let out: [u8; 64] = [0u8; 64]
+    let wn: u64 = blockstate_with_prop_zero("minecraft:cocoa[age=2,facing=south]", "age", mut out)
+
+    let ih: [u64; 2] = [bh, h.item_sugar_cane]
+    let cnt: [i64; 2] = [3i64, 1i64]
+    let sub: bool = subtract_replant_drop(ih, mut cnt, bh, h.item_air, true)
+
+    let rng: u64 = 123u64
+    let xp: i32 = sample_xp_delta(.Reward, mut rng)
+    let lay: ConfigScreenLayout = compute_config_layout(640.0f32, 360.0f32)
+    let is_cmd: bool = starts_with_rch_command("/rightclickharvest status")
+
+    let p: PlayerSnapshot = PlayerSnapshot {
+        player_id: 1u32, game_mode: marrow.GAME_MODE_SURVIVAL, crouching: false, instabuild: false,
+        food_level: 20u32, xp_level: 3i32, pos: marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 },
+        held_item_hash: 0u64, held_empty: true, hoe_tier: .None,
+    }
+    let pre: PrecheckResult = eval_precheck(cfg, p, HAND_MAIN, plant_info_none(), block_tag_flags_none(), true)
+    bh != 0u64 && age == .Some(2u16) && wn > 0u64 && sub && cnt[0u64] == 2i64
+        && xp >= 0i32 && xp <= 2i32 && lay.panel.w > 0.0f32 && is_cmd && pre == .Allow
+}
+
+test "hot_paths_zero_heap_allocs" {
+    assert zero_alloc_hot_path_probe()
+}
+
+test "harvest_mid_radius_break_no_require_hoe_unbreaking_and_border" {
+    let w: FakeWorld = fw_new()
+    fw_register_wheat(mut w)
+    let cane_h: u64 = w.hashes.item_sugar_cane
+    let seed_h: u64 = marrow.channel_hash("minecraft:wheat_seeds")
+    w.plants.push(PlantInfo {
+        kind: .SugarCane, state_id: 70u32, age: 0u16, max_age: 15u16, is_mature: false,
+        replant_state_id: 0u32, block_hash: cane_h, clone_item_hash: cane_h, block_item_hash: cane_h,
+    })
+    w.tags.push(TagEntry {
+        block_hash: cane_h,
+        flags: BlockTagFlags { blacklisted: false, hoe_never_required: false, radius_blacklisted: true },
+    })
+
+    // Cross around (4, 2, 4): N=(4,3) wheat, E=(5,4) wheat (denied by border), S=(4,5) 2-tall sugar cane, W=(3,4) wheat.
+    fw_set_state(mut w, 0i32, 4i32, 2i32, 4i32, 17u32)
+    fw_set_state(mut w, 0i32, 4i32, 2i32, 3i32, 17u32)
+    fw_set_state(mut w, 0i32, 5i32, 2i32, 4i32, 17u32)
+    fw_set_state(mut w, 0i32, 4i32, 2i32, 5i32, 70u32)
+    fw_set_state(mut w, 0i32, 4i32, 3i32, 5i32, 70u32)
+    fw_set_state(mut w, 0i32, 3i32, 2i32, 4i32, 17u32)
+    w.denied.push(PosKey { dim: 0i32, x: 5i32, y: 2i32, z: 4i32 })
+
+    // Iron hoe (Low tier) with 1 durability + Fortune III + Unbreaking saves the 1st hit (N),
+    // breaks on 2nd harvested wheat (W), so center (4,4) harvests bare-handed with NO Fortune!
+    fw_equip_hoe(mut w, "minecraft:iron_hoe", .Low, 1u32, 250u32)
+    w.held_fortune = 3i64
+    w.held_skip_next_damage = true
+
+    let s = std.sync.Shared.new_mutex<FakeWorld>(move w)
+    defer std.sync.Shared.release_mutex<FakeWorld>(move s)
+    let cfg: Config = config_default()
+    cfg.require_hoe = false
+    let rng: u64 = 2026u64
+
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Success
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_get_state(fw, 0i32, 4i32, 2i32, 3i32) == 10u32 // N harvested (Fortune III: 2+3-1 = 4 seeds)
+        assert fw_get_state(fw, 0i32, 5i32, 2i32, 4i32) == 17u32 // E blocked by mayInteract
+        assert fw_get_state(fw, 0i32, 4i32, 3i32, 5i32) == 70u32 // S sugar cane skipped (radius_harvest_blacklist)
+        assert fw_get_state(fw, 0i32, 3i32, 2i32, 4i32) == 10u32 // W harvested (Fortune III: 4 seeds, breaks hoe)
+        assert fw_get_state(fw, 0i32, 4i32, 2i32, 4i32) == 10u32 // Center harvested bare-handed (2-1 = 1 seed)
+        assert fw.tool_breaks == 1u32
+        assert fw.player.held_empty
+        assert fw_drop_total(fw, seed_h) == 9i64 // 4 + 4 + 1
+
+        // UNBREAKABLE hoe loses 0 durability.
+        fw_set_state(mut fw, 0i32, 10i32, 2i32, 10i32, 17u32)
+        fw_equip_hoe(mut fw, "minecraft:wooden_hoe", .Untiered, 1u32, 59u32)
+        fw.held_unbreakable = true
+    })
+    assert run_fw(s, mut cfg, mut rng, 10i32, 2i32, 10i32, 2u8, HAND_MAIN) == .Success
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw.held_durability == 1u32
+        assert fw.tool_breaks == 1u32
+    })
+}
+
+test "config_screen_reset_cancel_links_reload_and_join_sync" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _eid = marrow.sim_add_player(sim, 11u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.viewport_w = 1146i32
+        st.viewport_h = 480i32
+    })
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let c: Config = config_default()
+        c.require_hoe = true
+        c.hunger_level = .High
+        config_save(c)
+        on_config_reload()
+    }
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 11u32, ..marrow.event_context_empty() })
+    provide { marrow.SimHost(sim) } {
+        on_player_join()
+    }
+    // Open config screen, click link_github (sets copied_link_ticks), click Reset, then Cancel (does not overwrite saved).
+    marrow.sim_set_command_text(sim, "rightclickharvest config")
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+    }
+    marrow.sim_click(sim, "rch.cfg.link_github")
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    provide { marrow.SimHost(sim) } {
+        let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else {
+            assert false
+            return
+        }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].copied_link_idx == 1u8
+        assert sl[0u64].copied_link_ticks == LINK_COPIED_TICKS
+        marrow.state_release<StateAnchor>(move lease)
+    }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "rch.cfg.reset")
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        // on_config_reload while screen is open must not clobber the user's draft.
+        on_config_reload()
+        let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else {
+            assert false
+            return
+        }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].draft_cfg.require_hoe
+        assert sl[0u64].cfg.require_hoe
+        marrow.state_release<StateAnchor>(move lease)
+    }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "rch.cfg.cancel")
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        assert !marrow.Ui.gui_screen_open()
+        assert config_load().require_hoe
+        assert config_load().hunger_level == .High
+        on_shutdown()
+    }
+}

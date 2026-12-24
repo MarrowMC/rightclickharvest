@@ -1,0 +1,236 @@
+namespace rightclickharvest
+
+// Upstream block/item tag identifiers, cached `xxh64` hashes, hoe-tier
+// classification, and exact upstream radius-harvest offset patterns.
+
+/// Block tag excluding blocks from right-click harvesting.
+pub const TAG_BLACKLIST: str = "rightclickharvest:blacklist"
+
+/// Block tag allowing harvesting without a hoe even when `requireHoe` is `true`.
+pub const TAG_HOE_NEVER_REQUIRED: str = "rightclickharvest:hoe_never_required"
+
+/// Block tag excluding blocks from initiating or being hit by radius harvesting.
+pub const TAG_RADIUS_HARVEST_BLACKLIST: str = "rightclickharvest:radius_harvest_blacklist"
+
+/// Item tag for low-tier hoes (5-block cardinal cross: `radius = 1`, Manhattan).
+pub const TAG_LOW_TIER_HOES: str = "rightclickharvest:low_tier_hoes"
+
+/// Item tag for mid-tier hoes (9-block 3x3 square: `radius = 1`).
+pub const TAG_MID_TIER_HOES: str = "rightclickharvest:mid_tier_hoes"
+
+/// Item tag for high-tier hoes (13-block diamond: `radius = 2`, Manhattan).
+pub const TAG_HIGH_TIER_HOES: str = "rightclickharvest:high_tier_hoes"
+
+/// Vanilla item tag for all hoes (`ItemTags.HOES`).
+pub const TAG_VANILLA_HOES: str = "minecraft:hoes"
+
+/// Vanilla sound event played when harvesting crops, cocoa, sugar cane, or cactus.
+pub const SOUND_CROP_PLANTED: str = "minecraft:item.crop.plant"
+
+/// Vanilla sound event played when harvesting nether wart.
+pub const SOUND_NETHER_WART_PLANTED: str = "minecraft:item.nether_wart.plant"
+
+/// Maximum number of non-center neighbor offsets in any radius-harvest tier (`12` for high tier).
+pub const MAX_RADIUS_NEIGHBORS: u64 = 12u64
+
+/// Precomputed `xxh64` (seed `0`) registry, tag, sound, and channel hashes.
+@derive(Copy, Eq)
+pub struct CachedHashes {
+    /// Hash of `rightclickharvest:blacklist`.
+    pub tag_blacklist: u64
+    /// Hash of `rightclickharvest:hoe_never_required`.
+    pub tag_hoe_never_required: u64
+    /// Hash of `rightclickharvest:radius_harvest_blacklist`.
+    pub tag_radius_blacklist: u64
+    /// Hash of `rightclickharvest:low_tier_hoes`.
+    pub tag_low_tier_hoes: u64
+    /// Hash of `rightclickharvest:mid_tier_hoes`.
+    pub tag_mid_tier_hoes: u64
+    /// Hash of `rightclickharvest:high_tier_hoes`.
+    pub tag_high_tier_hoes: u64
+    /// Hash of `minecraft:hoes`.
+    pub tag_vanilla_hoes: u64
+    /// Hash of `minecraft:air`.
+    pub item_air: u64
+    /// Hash of `minecraft:sugar_cane`.
+    pub item_sugar_cane: u64
+    /// Hash of `minecraft:cactus`.
+    pub item_cactus: u64
+    /// Hash of `minecraft:item.crop.plant`.
+    pub sound_crop_planted: u64
+    /// Hash of `minecraft:item.nether_wart.plant`.
+    pub sound_nether_wart_planted: u64
+    /// Hash of `rightclickharvest:config_sync`.
+    pub sync_channel: u64
+}
+
+/// Computes all `CachedHashes` once during initialization.
+@budget(max_heap_allocs: 0)
+pub fn cached_hashes_new() -> CachedHashes {
+    CachedHashes {
+        tag_blacklist: marrow.channel_hash(TAG_BLACKLIST)
+        tag_hoe_never_required: marrow.channel_hash(TAG_HOE_NEVER_REQUIRED)
+        tag_radius_blacklist: marrow.channel_hash(TAG_RADIUS_HARVEST_BLACKLIST)
+        tag_low_tier_hoes: marrow.channel_hash(TAG_LOW_TIER_HOES)
+        tag_mid_tier_hoes: marrow.channel_hash(TAG_MID_TIER_HOES)
+        tag_high_tier_hoes: marrow.channel_hash(TAG_HIGH_TIER_HOES)
+        tag_vanilla_hoes: marrow.channel_hash(TAG_VANILLA_HOES)
+        item_air: marrow.channel_hash("minecraft:air")
+        item_sugar_cane: marrow.channel_hash("minecraft:sugar_cane")
+        item_cactus: marrow.channel_hash("minecraft:cactus")
+        sound_crop_planted: marrow.channel_hash(SOUND_CROP_PLANTED)
+        sound_nether_wart_planted: marrow.channel_hash(SOUND_NETHER_WART_PLANTED)
+        sync_channel: marrow.channel_hash(SYNC_CHANNEL_NAME)
+    }
+}
+
+/// Resolved hoe classification for a held item stack.
+@derive(Copy, Eq)
+pub enum HoeTier {
+    /// Not a hoe.
+    None
+    /// Recognized hoe with no radius tier (for example wooden or stone hoe): 1 block.
+    Untiered
+    /// `#rightclickharvest:low_tier_hoes`: 4 cardinal neighbors + center (5 blocks).
+    Low
+    /// `#rightclickharvest:mid_tier_hoes`: 3x3 square (9 blocks).
+    Mid
+    /// `#rightclickharvest:high_tier_hoes`: Manhattan distance `<= 2` diamond (13 blocks).
+    High
+}
+
+/// Returns `true` when `tier` represents any recognized hoe.
+@budget(max_heap_allocs: 0)
+pub fn is_hoe_tier(tier: HoeTier) -> bool {
+    match tier {
+        .None => false,
+        _ => true,
+    }
+}
+
+/// Resolves `HoeTier` from pre-evaluated tag flags in exact upstream precedence (`high > mid > low > untiered`).
+@budget(max_heap_allocs: 0)
+pub fn hoe_tier_from_flags(
+    in_high: bool,
+    in_mid: bool,
+    in_low: bool,
+    in_vanilla_hoes: bool,
+    has_hoe_transformer: bool,
+) -> HoeTier {
+    if in_high {
+        .High
+    } else if in_mid {
+        .Mid
+    } else if in_low {
+        .Low
+    } else if in_vanilla_hoes || has_hoe_transformer {
+        .Untiered
+    } else {
+        .None
+    }
+}
+
+/// Queries `marrow.Data.tag_has` to classify `item_hash` (plus `has_hoe_transformer` from `BLOCK_TRANSFORMER`).
+pub fn classify_hoe_tier(
+    hashes: CachedHashes,
+    item_hash: u64,
+    has_hoe_transformer: bool,
+) -> HoeTier needs { marrow.Data } {
+    if item_hash == 0u64 || item_hash == hashes.item_air {
+        return .None
+    }
+    let key: resource.ResourceKey = resource.key_from_bits(item_hash)
+    let in_high: bool = marrow.Data.tag_has(hashes.tag_high_tier_hoes, key)
+    if in_high {
+        return .High
+    }
+    let in_mid: bool = marrow.Data.tag_has(hashes.tag_mid_tier_hoes, key)
+    if in_mid {
+        return .Mid
+    }
+    let in_low: bool = marrow.Data.tag_has(hashes.tag_low_tier_hoes, key)
+    if in_low {
+        return .Low
+    }
+    let in_vanilla: bool = marrow.Data.tag_has(hashes.tag_vanilla_hoes, key)
+    hoe_tier_from_flags(false, false, false, in_vanilla, has_hoe_transformer)
+}
+
+/// Returns `true` when `block_hash` is in `#rightclickharvest:blacklist`.
+pub fn is_block_blacklisted(hashes: CachedHashes, block_hash: u64) -> bool needs { marrow.Data } {
+    if block_hash == 0u64 {
+        return false
+    }
+    marrow.Data.tag_has(hashes.tag_blacklist, resource.key_from_bits(block_hash))
+}
+
+/// Returns `true` when `block_hash` is in `#rightclickharvest:hoe_never_required`.
+pub fn is_block_hoe_never_required(hashes: CachedHashes, block_hash: u64) -> bool needs { marrow.Data } {
+    if block_hash == 0u64 {
+        return false
+    }
+    marrow.Data.tag_has(hashes.tag_hoe_never_required, resource.key_from_bits(block_hash))
+}
+
+/// Returns `true` when `block_hash` is in `#rightclickharvest:radius_harvest_blacklist`.
+pub fn is_block_radius_blacklisted(hashes: CachedHashes, block_hash: u64) -> bool needs { marrow.Data } {
+    if block_hash == 0u64 {
+        return false
+    }
+    marrow.Data.tag_has(hashes.tag_radius_blacklist, resource.key_from_bits(block_hash))
+}
+
+/// Writes the non-center `(dx, dz)` neighbor offsets for `tier` into `out` in exact upstream order.
+///
+/// Returns the number of offsets written (`0`, `4`, `8`, or `12`).
+@budget(max_heap_allocs: 0)
+pub fn radius_offsets(tier: HoeTier, mut out: [(i32, i32); 12]) -> u64 {
+    match tier {
+        .None => 0u64,
+        .Untiered => 0u64,
+        .Low => {
+            // Exact upstream CARDINAL_DIRECTIONS order: NORTH, EAST, SOUTH, WEST.
+            out[0u64] = (0i32, -1i32)
+            out[1u64] = (1i32, 0i32)
+            out[2u64] = (0i32, 1i32)
+            out[3u64] = (-1i32, 0i32)
+            4u64
+        },
+        .Mid => {
+            // Exact upstream loop: x in -1..=1, z in -1..=1, skipping (0, 0).
+            let n: u64 = 0u64
+            let x: i32 = -1i32
+            while x <= 1i32 {
+                let z: i32 = -1i32
+                while z <= 1i32 {
+                    if x != 0i32 || z != 0i32 {
+                        out[n] = (x, z)
+                        n += 1u64
+                    }
+                    z += 1i32
+                }
+                x += 1i32
+            }
+            n
+        },
+        .High => {
+            // Exact upstream loop: x in -2..=2, z in -2..=2, skipping (0, 0) and |x| + |z| > 2.
+            let n: u64 = 0u64
+            let x: i32 = -2i32
+            while x <= 2i32 {
+                let ax: i32 = if x < 0i32 { -x } else { x }
+                let z: i32 = -2i32
+                while z <= 2i32 {
+                    let az: i32 = if z < 0i32 { -z } else { z }
+                    if (x != 0i32 || z != 0i32) && ax + az <= 2i32 {
+                        out[n] = (x, z)
+                        n += 1u64
+                    }
+                    z += 1i32
+                }
+                x += 1i32
+            }
+            n
+        },
+    }
+}

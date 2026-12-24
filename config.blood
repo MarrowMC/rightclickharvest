@@ -1,0 +1,380 @@
+namespace rightclickharvest
+
+// Typed configuration model, schema, fail-closed parsers, and `.bcfg` persistence
+// matching upstream RightClickHarvest `4.7.2+26.4.x` (`Config.java`).
+
+/// Canonical mod identifier and Minecraft resource namespace.
+pub const MOD_ID: str = "rightclickharvest"
+
+/// Human-readable display name.
+pub const MOD_NAME: str = "Right Click Harvest"
+
+/// Base food exhaustion per harvested block before `HungerLevel` scaling (vanilla break is `0.005`).
+pub const BASE_EXHAUSTION: f32 = 0.008f32
+
+/// Minimum inclusive XP sampled by `ExperienceType.Cost` and `ExperienceType.Reward`.
+pub const XP_MIN_INCLUSIVE: i32 = 0i32
+
+/// Maximum inclusive XP sampled by `ExperienceType.Cost` and `ExperienceType.Reward`.
+pub const XP_MAX_INCLUSIVE: i32 = 2i32
+
+/// Config key for `requireHoe` in `config/rightclickharvest.bcfg`.
+pub const CFG_KEY_REQUIRE_HOE: str = "rightclickharvest.requireHoe"
+
+/// Config key for `harvestInRadius` in `config/rightclickharvest.bcfg`.
+pub const CFG_KEY_HARVEST_IN_RADIUS: str = "rightclickharvest.harvestInRadius"
+
+/// Config key for `hungerLevel` in `config/rightclickharvest.bcfg`.
+pub const CFG_KEY_HUNGER_LEVEL: str = "rightclickharvest.hungerLevel"
+
+/// Config key for `experienceType` in `config/rightclickharvest.bcfg`.
+pub const CFG_KEY_EXPERIENCE_TYPE: str = "rightclickharvest.experienceType"
+
+/// Config key for hidden `hasUserBeenWarnedForNotUsingHoe` in `config/rightclickharvest.bcfg`.
+pub const CFG_KEY_WARNED_NO_HOE: str = "rightclickharvest.hasUserBeenWarnedForNotUsingHoe"
+
+/// Config key for deprecated hidden `showServerWarning` in `config/rightclickharvest.bcfg`.
+pub const CFG_KEY_SHOW_SERVER_WARNING: str = "rightclickharvest.showServerWarning"
+
+/// Upstream Discord URL from `Config.getLinks()`.
+pub const LINK_DISCORD_URL: str = "https://jamalam.tech/discord"
+
+/// Upstream GitHub URL from `Config.getLinks()`.
+pub const LINK_GITHUB_URL: str = "https://github.com/JamCoreModding/right-click-harvest"
+
+/// Upstream Modrinth URL from `Config.getLinks()`.
+pub const LINK_MODRINTH_URL: str = "https://modrinth.com/mod/rightclickharvest"
+
+/// Maximum accepted byte length for a single parsed config value string.
+pub const CFG_MAX_VALUE_BYTES: u64 = 64u64
+
+/// Food exhaustion tier applied per harvested block (`Config.HungerLevel`).
+@derive(Copy, Eq)
+pub enum HungerLevel {
+    /// No hunger check and `0.0` exhaustion modifier.
+    None
+    /// `0.5` exhaustion modifier (`0.004` per block).
+    Low
+    /// `1.0` exhaustion modifier (`0.008` per block).
+    Normal
+    /// `2.0` exhaustion modifier (`0.016` per block).
+    High
+}
+
+/// Experience adjustment mode per harvested block (`Config.ExperienceType`).
+@derive(Copy, Eq)
+pub enum ExperienceType {
+    /// No XP deducted or awarded.
+    None
+    /// Deduct `0..=2` XP points per harvested block (requires level `>= 2` in Survival).
+    Cost
+    /// Spawn `0..=2` XP as orbs at the player's position per harvested block.
+    Reward
+}
+
+/// Complete RightClickHarvest configuration matching upstream `4.7.2+26.4.x`.
+@derive(Copy, Eq)
+pub struct Config {
+    /// Whether a hoe is required for blocks outside `#rightclickharvest:hoe_never_required`.
+    pub require_hoe: bool
+    /// Whether tiered hoes harvest multiple mature blocks in a radius.
+    pub harvest_in_radius: bool
+    /// Hunger exhaustion tier applied per harvested block.
+    pub hunger_level: HungerLevel
+    /// XP cost or reward mode applied per harvested block.
+    pub experience_type: ExperienceType
+    /// Hidden in GUI: suppresses the one-time empty-hand warning when `require_hoe` is `true`.
+    pub has_user_been_warned_for_not_using_hoe: bool
+    /// Hidden in GUI: deprecated upstream compatibility field (unused in `4.7.2`).
+    pub show_server_warning: bool
+}
+
+/// Returns the upstream default `Config`.
+@budget(max_heap_allocs: 0)
+pub fn config_default() -> Config {
+    Config {
+        require_hoe: false
+        harvest_in_radius: true
+        hunger_level: .None
+        experience_type: .None
+        has_user_been_warned_for_not_using_hoe: false
+        show_server_warning: false
+    }
+}
+
+/// Returns the upstream exhaustion multiplier for `level`.
+@budget(max_heap_allocs: 0)
+pub fn hunger_modifier(level: HungerLevel) -> f32 {
+    match level {
+        .None => 0.0f32,
+        .Low => 0.5f32,
+        .Normal => 1.0f32,
+        .High => 2.0f32,
+    }
+}
+
+/// Returns the exact food exhaustion added per harvested block for `level`.
+@budget(max_heap_allocs: 0)
+pub fn exhaustion_for(level: HungerLevel) -> f32 {
+    BASE_EXHAUSTION * hunger_modifier(level)
+}
+
+/// Converts `HungerLevel` to its stable ordinal (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn hunger_to_u8(level: HungerLevel) -> u8 {
+    match level {
+        .None => 0u8,
+        .Low => 1u8,
+        .Normal => 2u8,
+        .High => 3u8,
+    }
+}
+
+/// Decodes a `HungerLevel` from its stable ordinal (`0..=3`), failing closed on other values.
+@budget(max_heap_allocs: 0)
+pub fn hunger_from_u8(raw: u8) -> Option<HungerLevel> {
+    match raw {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Low),
+        2u8 => .Some(.Normal),
+        3u8 => .Some(.High),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical uppercase config name for `level`.
+@budget(max_heap_allocs: 0)
+pub fn hunger_name(level: HungerLevel) -> str {
+    match level {
+        .None => "NONE",
+        .Low => "LOW",
+        .Normal => "NORMAL",
+        .High => "HIGH",
+    }
+}
+
+/// Converts `ExperienceType` to its stable ordinal (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn exp_to_u8(kind: ExperienceType) -> u8 {
+    match kind {
+        .None => 0u8,
+        .Cost => 1u8,
+        .Reward => 2u8,
+    }
+}
+
+/// Decodes an `ExperienceType` from its stable ordinal (`0..=2`), failing closed on other values.
+@budget(max_heap_allocs: 0)
+pub fn exp_from_u8(raw: u8) -> Option<ExperienceType> {
+    match raw {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Cost),
+        2u8 => .Some(.Reward),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical uppercase config name for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn exp_name(kind: ExperienceType) -> str {
+    match kind {
+        .None => "NONE",
+        .Cost => "COST",
+        .Reward => "REWARD",
+    }
+}
+
+/// Returns `"true"` or `"false"` for `val`.
+@budget(max_heap_allocs: 0)
+pub fn bool_name(val: bool) -> str {
+    if val { "true" } else { "false" }
+}
+
+/// Compares `raw` (ignoring leading/trailing ASCII whitespace and ASCII case) to lowercase `target`.
+@budget(max_heap_allocs: 0)
+pub fn eq_ascii_trimmed_ci(raw: str, target_lower: str) -> bool {
+    let ba: [u8] = raw
+    let bb: [u8] = target_lower
+    let lo: u64 = 0u64
+    let hi: u64 = ba.len()
+    while lo < hi && is_ascii_ws(ba[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(ba[hi - 1u64]) {
+        hi -= 1u64
+    }
+    if hi - lo != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bb.len() {
+        let c: u8 = ba[lo + i]
+        let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+/// Parses `"true"` or `"false"` (case-insensitive, trimmed), failing closed on any other input.
+@budget(max_heap_allocs: 0)
+pub fn parse_bool_strict(raw: str) -> Option<bool> {
+    if raw.len() > CFG_MAX_VALUE_BYTES {
+        return .None
+    }
+    if eq_ascii_trimmed_ci(raw, "true") {
+        .Some(true)
+    } else if eq_ascii_trimmed_ci(raw, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parses a `HungerLevel` name (case-insensitive, trimmed), failing closed on unknown input.
+@budget(max_heap_allocs: 0)
+pub fn parse_hunger_level(raw: str) -> Option<HungerLevel> {
+    if raw.len() > CFG_MAX_VALUE_BYTES {
+        return .None
+    }
+    if eq_ascii_trimmed_ci(raw, "none") {
+        .Some(.None)
+    } else if eq_ascii_trimmed_ci(raw, "low") {
+        .Some(.Low)
+    } else if eq_ascii_trimmed_ci(raw, "normal") {
+        .Some(.Normal)
+    } else if eq_ascii_trimmed_ci(raw, "high") {
+        .Some(.High)
+    } else {
+        .None
+    }
+}
+
+/// Parses an `ExperienceType` name (case-insensitive, trimmed), failing closed on unknown input.
+@budget(max_heap_allocs: 0)
+pub fn parse_experience_type(raw: str) -> Option<ExperienceType> {
+    if raw.len() > CFG_MAX_VALUE_BYTES {
+        return .None
+    }
+    if eq_ascii_trimmed_ci(raw, "none") {
+        .Some(.None)
+    } else if eq_ascii_trimmed_ci(raw, "cost") {
+        .Some(.Cost)
+    } else if eq_ascii_trimmed_ci(raw, "reward") {
+        .Some(.Reward)
+    } else {
+        .None
+    }
+}
+
+/// Reads a single named field from `cfg` (accepts short upstream camelCase key, case-insensitive).
+@budget(max_heap_allocs: 0)
+pub fn config_get_field(cfg: Config, key: str) -> Option<str> {
+    if eq_ascii_trimmed_ci(key, "requirehoe") {
+        .Some(bool_name(cfg.require_hoe))
+    } else if eq_ascii_trimmed_ci(key, "harvestinradius") {
+        .Some(bool_name(cfg.harvest_in_radius))
+    } else if eq_ascii_trimmed_ci(key, "hungerlevel") {
+        .Some(hunger_name(cfg.hunger_level))
+    } else if eq_ascii_trimmed_ci(key, "experiencetype") {
+        .Some(exp_name(cfg.experience_type))
+    } else if eq_ascii_trimmed_ci(key, "hasuserbeenwarnedfornotusinghoe") {
+        .Some(bool_name(cfg.has_user_been_warned_for_not_using_hoe))
+    } else if eq_ascii_trimmed_ci(key, "showserverwarning") {
+        .Some(bool_name(cfg.show_server_warning))
+    } else {
+        .None
+    }
+}
+
+/// Updates a single named field on `cfg`, returning `false` without mutating on unknown key or invalid value.
+@budget(max_heap_allocs: 0)
+pub fn config_set_field(mut cfg: Config, key: str, val: str) -> bool {
+    if eq_ascii_trimmed_ci(key, "requirehoe") {
+        let .Some(v) = parse_bool_strict(val) else { return false }
+        cfg.require_hoe = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "harvestinradius") {
+        let .Some(v) = parse_bool_strict(val) else { return false }
+        cfg.harvest_in_radius = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "hungerlevel") {
+        let .Some(v) = parse_hunger_level(val) else { return false }
+        cfg.hunger_level = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "experiencetype") {
+        let .Some(v) = parse_experience_type(val) else { return false }
+        cfg.experience_type = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "hasuserbeenwarnedfornotusinghoe") {
+        let .Some(v) = parse_bool_strict(val) else { return false }
+        cfg.has_user_been_warned_for_not_using_hoe = v
+        true
+    } else if eq_ascii_trimmed_ci(key, "showserverwarning") {
+        let .Some(v) = parse_bool_strict(val) else { return false }
+        cfg.show_server_warning = v
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when the four gameplay-affecting fields of `a` and `b` match.
+@budget(max_heap_allocs: 0)
+pub fn config_gameplay_eq(a: Config, b: Config) -> bool {
+    a.require_hoe == b.require_hoe
+        && a.harvest_in_radius == b.harvest_in_radius
+        && a.hunger_level == b.hunger_level
+        && a.experience_type == b.experience_type
+}
+
+/// Loads `Config` from `marrow.Save.cfg_get`, falling back to upstream defaults for missing or invalid entries.
+pub fn config_load() -> Config needs { marrow.Save } {
+    let def: Config = config_default()
+    let r_hoe: str = marrow.Save.cfg_get(CFG_KEY_REQUIRE_HOE, "false")
+    let r_rad: str = marrow.Save.cfg_get(CFG_KEY_HARVEST_IN_RADIUS, "true")
+    let r_hng: str = marrow.Save.cfg_get(CFG_KEY_HUNGER_LEVEL, "NONE")
+    let r_exp: str = marrow.Save.cfg_get(CFG_KEY_EXPERIENCE_TYPE, "NONE")
+    let r_wrn: str = marrow.Save.cfg_get(CFG_KEY_WARNED_NO_HOE, "false")
+    let r_srv: str = marrow.Save.cfg_get(CFG_KEY_SHOW_SERVER_WARNING, "false")
+    Config {
+        require_hoe: parse_bool_strict(r_hoe).unwrap_or(def.require_hoe)
+        harvest_in_radius: parse_bool_strict(r_rad).unwrap_or(def.harvest_in_radius)
+        hunger_level: parse_hunger_level(r_hng).unwrap_or(def.hunger_level)
+        experience_type: parse_experience_type(r_exp).unwrap_or(def.experience_type)
+        has_user_been_warned_for_not_using_hoe: parse_bool_strict(r_wrn).unwrap_or(def.has_user_been_warned_for_not_using_hoe)
+        show_server_warning: parse_bool_strict(r_srv).unwrap_or(def.show_server_warning)
+    }
+}
+
+/// Persists all `Config` fields to `config/rightclickharvest.bcfg` via `marrow.Save.cfg_set`.
+pub fn config_save(cfg: Config) needs { marrow.Save } {
+    marrow.Save.cfg_set(CFG_KEY_REQUIRE_HOE, bool_name(cfg.require_hoe))
+    marrow.Save.cfg_set(CFG_KEY_HARVEST_IN_RADIUS, bool_name(cfg.harvest_in_radius))
+    marrow.Save.cfg_set(CFG_KEY_HUNGER_LEVEL, hunger_name(cfg.hunger_level))
+    marrow.Save.cfg_set(CFG_KEY_EXPERIENCE_TYPE, exp_name(cfg.experience_type))
+    marrow.Save.cfg_set(CFG_KEY_WARNED_NO_HOE, bool_name(cfg.has_user_been_warned_for_not_using_hoe))
+    marrow.Save.cfg_set(CFG_KEY_SHOW_SERVER_WARNING, bool_name(cfg.show_server_warning))
+}
+
+/// Formats a compact one-line summary of the active `Config` for status output and logs.
+pub fn config_summary(cfg: Config) -> str {
+    let rh: str = bool_name(cfg.require_hoe)
+    let hr: str = bool_name(cfg.harvest_in_radius)
+    let hl: str = hunger_name(cfg.hunger_level)
+    let et: str = exp_name(cfg.experience_type)
+    "requireHoe=$rh, harvestInRadius=$hr, hungerLevel=$hl, experienceType=$et"
+}
+
+/// Total number of upstream config fields (4 visible in GUI + 2 hidden).
+pub const CONFIG_FIELD_COUNT: u64 = 6u64
+
+/// Number of config fields visible in the in-game config screen.
+pub const CONFIG_VISIBLE_FIELD_COUNT: u64 = 4u64

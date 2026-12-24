@@ -1,0 +1,91 @@
+namespace rightclickharvest
+
+// Persistent runtime state anchored via `marrow.StateLease` behind a single
+// heap-allocated `std.Box<LiveState>` (8-byte handle in `std.hot`, minimal
+// hook stack frame on the Windows JVM render thread).
+
+/// Maximum ticks to wait for `ChatScreen` to close before opening the config screen.
+pub const PENDING_OPEN_TTL_TICKS: u8 = 10u8
+
+/// Maximum ticks to wait for `Ui.gui_screen_id()` to reflect `open_local_screen` on live hosts.
+pub const OPEN_ACK_TTL_TICKS: u8 = 20u8
+
+/// Mutable live state for `rightclickharvest`.
+pub struct LiveState {
+    /// Active configuration (loaded from `.bcfg` or updated by server sync).
+    pub cfg: Config
+    /// Uncommitted draft edited inside the in-game config screen.
+    pub draft_cfg: Config
+    /// Precomputed `xxh64` hashes for tags, items, sounds, and channels.
+    pub hashes: CachedHashes
+    /// SplitMix64 PRNG state for `UniformInt(0, 2)` XP sampling.
+    pub rng_state: u64
+    /// True after `on_init` has loaded config from `marrow.Save`.
+    pub initialized: bool
+    /// True when the active gameplay config was synced from a server `S2C` packet.
+    pub remote_synced: bool
+    /// Session-only: true while the local config screen is requested/open (never persisted).
+    pub config_open: bool
+    /// Session-only: true once `Ui.gui_screen_id() == CONFIG_SCREEN_ID` has been observed.
+    pub config_seen_open: bool
+    /// Session-only: remaining ticks waiting for `open_local_screen` acknowledgment.
+    pub open_ack_ticks: u8
+    /// Session-only: remaining ticks waiting for `ChatScreen` to close before opening config.
+    pub pending_open_ticks: u8
+    /// Session-only: index of the most recently copied upstream link button (`0..=2`).
+    pub copied_link_idx: u8
+    /// Session-only: remaining ticks to display `Copied!` on `copied_link_idx`.
+    pub copied_link_ticks: u32
+}
+
+/// Thin boxed anchor stored in `marrow.StateLease` so `std.hot` holds only a `std.Box` pointer.
+pub struct StateAnchor {
+    /// Heap-allocated `LiveState`.
+    pub inner: std.Box<LiveState>
+}
+
+/// Creates a fresh `LiveState` with upstream defaults and a non-zero PRNG seed.
+pub fn live_state_new(seed: u64) -> LiveState {
+    let def: Config = config_default()
+    let safe_seed: u64 = if seed == 0u64 { 0x5243_4834_3732_0001u64 } else { seed }
+    LiveState {
+        cfg: def
+        draft_cfg: def
+        hashes: cached_hashes_new()
+        rng_state: safe_seed
+        initialized: false
+        remote_synced: false
+        config_open: false
+        config_seen_open: false
+        open_ack_ticks: 0u8
+        pending_open_ticks: 0u8
+        copied_link_idx: 0u8
+        copied_link_ticks: 0u32
+    }
+}
+
+/// Clears all session-only UI state so no ghost screen can ever survive reload or shutdown.
+@budget(max_heap_allocs: 0)
+pub fn clear_session_ui(mut st: LiveState) {
+    st.config_open = false
+    st.config_seen_open = false
+    st.open_ack_ticks = 0u8
+    st.pending_open_ticks = 0u8
+    st.copied_link_ticks = 0u32
+    st.draft_cfg = st.cfg
+}
+
+/// Claims (or lazily allocates) the mod's persistent `StateAnchor` lease.
+pub fn claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    match marrow.state_try_claim<StateAnchor>() {
+        .Ready { lease } => .Some(move lease),
+        .Busy => .None,
+        .Missing => {
+            let seed: u64 = marrow.Core.rng_seed()
+            let anchor: StateAnchor = StateAnchor {
+                inner: std.Box.new<LiveState>(live_state_new(seed))
+            }
+            marrow.state_init<StateAnchor>(move anchor)
+        },
+    }
+}

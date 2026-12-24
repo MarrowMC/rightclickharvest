@@ -1,0 +1,85 @@
+namespace rightclickharvest
+
+// Localization lookup backed by `marrow.Assets.localize` with complete `en_us`
+// fallbacks for all 26 upstream keys so zero raw translation keys ever render.
+
+priv const I18N_BUF_BYTES: u64 = 512u64
+
+/// Resolves a translation key through `marrow.Assets.localize`, returning `fallback` when absent or invalid UTF-8.
+pub fn tr(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 512] = [0u8; 512]
+    let total: u32 = marrow.Assets.localize(marrow.channel_hash(key), mut buf)
+    if total == 0u32 || total.to_u64() > I18N_BUF_BYTES {
+        return fallback.clone()
+    }
+    let n: u64 = total.to_u64()
+    try {
+        std.text.from_utf8_slice(buf[0u64..n])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+/// Returns the localized label for `level`.
+pub fn tr_hunger(level: HungerLevel) -> str needs { marrow.Assets } {
+    match level {
+        .None => tr("config.rightclickharvest.hungerLevel.none", "None"),
+        .Low => tr("config.rightclickharvest.hungerLevel.low", "Low"),
+        .Normal => tr("config.rightclickharvest.hungerLevel.normal", "Normal"),
+        .High => tr("config.rightclickharvest.hungerLevel.high", "High"),
+    }
+}
+
+/// Returns the localized label for `kind`.
+pub fn tr_exp(kind: ExperienceType) -> str needs { marrow.Assets } {
+    match kind {
+        .None => tr("config.rightclickharvest.experienceType.none", "None"),
+        .Cost => tr("config.rightclickharvest.experienceType.cost", "Cost XP"),
+        .Reward => tr("config.rightclickharvest.experienceType.reward", "Reward XP"),
+    }
+}
+
+/// Default `en_us` template for `text.rightclickharvest.use_a_hoe_warning`.
+pub const EN_USE_A_HOE_WARNING: str = "RightClickHarvest is configured to require holding a hoe for harvesting - do so, or set %s to %s in the config to disable this requirement. This message will only be shown once."
+
+/// Substitutes the first two `%s` placeholders in `template` with `arg0` and `arg1`.
+///
+/// Safe on arbitrary UTF-8 and on templates with fewer or more than two `%s` markers.
+pub fn format_two_placeholders(template: str, arg0: str, arg1: str) -> str {
+    let raw: [u8] = template
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + arg0.len() + arg1.len())
+    let idx: u64 = 0u64
+    let used: u32 = 0u32
+    while idx < n {
+        if raw[idx] == 37u8 && idx + 1u64 < n && raw[idx + 1u64] == 115u8 && used < 2u32 {
+            if used == 0u32 {
+                out.push_str(arg0)
+            } else {
+                out.push_str(arg1)
+            }
+            used += 1u32
+            idx += 2u64
+        } else {
+            out.push_byte(raw[idx])
+            idx += 1u64
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => template.clone(),
+    }
+}
+
+/// Formats the localized one-time warning shown when `requireHoe` is `true` and the player clicks with an empty hand.
+///
+/// When `styled` is `true`, wraps the two inserted arguments in Minecraft green (`§a...§r`) to match upstream.
+pub fn format_hoe_warning(template: str, require_hoe_label: str, styled: bool) -> str {
+    if styled {
+        let a0: str = "§a$require_hoe_label§r"
+        format_two_placeholders(template, a0, "§afalse§r")
+    } else {
+        format_two_placeholders(template, require_hoe_label, "false")
+    }
+}

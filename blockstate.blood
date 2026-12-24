@@ -1,0 +1,189 @@
+namespace rightclickharvest
+
+// Zero-allocation helpers for canonical Minecraft blockstate strings
+// (`ns:path` or `ns:path[k=v,...]`, as returned by `WorldRead.block_state_name`).
+
+/// Maximum byte length accepted for a canonical blockstate name.
+pub const MAX_BLOCKSTATE_NAME_BYTES: u64 = 256u64
+
+/// Returns the byte length of the `ns:path` prefix before `'['`, or `0` if empty or malformed.
+@budget(max_heap_allocs: 0)
+pub fn blockstate_base_len(raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_BLOCKSTATE_NAME_BYTES {
+        return 0u64
+    }
+    let saw_colon: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == 91u8 {
+            // '['
+            if i == 0u64 || !saw_colon || raw[n - 1u64] != 93u8 {
+                return 0u64
+            }
+            return i
+        }
+        if c == 93u8 || c <= 0x20u8 || c >= 0x7Fu8 {
+            return 0u64
+        }
+        if c == 58u8 {
+            // ':'
+            if saw_colon || i == 0u64 {
+                return 0u64
+            }
+            saw_colon = true
+        }
+        i += 1u64
+    }
+    if !saw_colon || raw[n - 1u64] == 58u8 {
+        return 0u64
+    }
+    n
+}
+
+/// Computes `xxh64(base_id, 0)` from a canonical `ns:path[...]` byte slice, or `0` if malformed.
+@budget(max_heap_allocs: 0)
+pub fn blockstate_base_hash(raw: [u8]) -> u64 {
+    let blen: u64 = blockstate_base_len(raw)
+    if blen == 0u64 || raw[blen - 1u64] == 58u8 {
+        return 0u64
+    }
+    std.hash.xxh64(raw[0u64..blen], 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses an unsigned integer property (`0..=65535`) named `prop` from `ns:path[k=v,...]`.
+@budget(max_heap_allocs: 0)
+pub fn blockstate_get_u16_prop(raw: [u8], prop: str) -> Option<u16> {
+    let blen: u64 = blockstate_base_len(raw)
+    let n: u64 = raw.len()
+    let pb: [u8] = prop
+    if blen == 0u64 || blen >= n || pb.len() == 0u64 || raw[n - 1u64] != 93u8 {
+        return .None
+    }
+    let cur: u64 = blen + 1u64
+    let end: u64 = n - 1u64
+    while cur < end {
+        let eq_pos: u64 = cur
+        while eq_pos < end && raw[eq_pos] != 61u8 && raw[eq_pos] != 44u8 {
+            eq_pos += 1u64
+        }
+        if eq_pos >= end || raw[eq_pos] != 61u8 || eq_pos == cur {
+            return .None
+        }
+        let val_start: u64 = eq_pos + 1u64
+        let val_end: u64 = val_start
+        while val_end < end && raw[val_end] != 44u8 {
+            if raw[val_end] == 61u8 || raw[val_end] == 91u8 || raw[val_end] == 93u8 {
+                return .None
+            }
+            val_end += 1u64
+        }
+        if val_end == val_start {
+            return .None
+        }
+        if slice_eq(raw[cur..eq_pos], pb) {
+            let acc: u32 = 0u32
+            let j: u64 = val_start
+            while j < val_end {
+                let d: u8 = raw[j]
+                if d < 48u8 || d > 57u8 {
+                    return .None
+                }
+                acc = acc * 10u32 + (d - 48u8).to_u32()
+                if acc > 65535u32 {
+                    return .None
+                }
+                j += 1u64
+            }
+            return .Some(acc.to_u16())
+        }
+        if val_end == end {
+            return .None
+        }
+        cur = val_end + 1u64
+    }
+    .None
+}
+
+/// Rewrites `prop=<digits>` to `prop=0` in `raw`, writing into `out` and preserving all other
+/// properties in their exact order (for example `facing` on cocoa or `ropelogged` on modded crops).
+///
+/// Returns the written byte length, or `0` if `raw` is malformed, `prop` is missing, or `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn blockstate_with_prop_zero(raw: [u8], prop: str, mut out: [u8]) -> u64 {
+    let blen: u64 = blockstate_base_len(raw)
+    let n: u64 = raw.len()
+    let pb: [u8] = prop
+    if blen == 0u64 || blen >= n || pb.len() == 0u64 || raw[n - 1u64] != 93u8 {
+        return 0u64
+    }
+    let cur: u64 = blen + 1u64
+    let end: u64 = n - 1u64
+    while cur < end {
+        let eq_pos: u64 = cur
+        while eq_pos < end && raw[eq_pos] != 61u8 && raw[eq_pos] != 44u8 {
+            eq_pos += 1u64
+        }
+        if eq_pos >= end || raw[eq_pos] != 61u8 || eq_pos == cur {
+            return 0u64
+        }
+        let val_start: u64 = eq_pos + 1u64
+        let val_end: u64 = val_start
+        while val_end < end && raw[val_end] != 44u8 {
+            if raw[val_end] == 61u8 || raw[val_end] == 91u8 || raw[val_end] == 93u8 {
+                return 0u64
+            }
+            val_end += 1u64
+        }
+        if val_end == val_start {
+            return 0u64
+        }
+        if slice_eq(raw[cur..eq_pos], pb) {
+            let j: u64 = val_start
+            while j < val_end {
+                if raw[j] < 48u8 || raw[j] > 57u8 {
+                    return 0u64
+                }
+                j += 1u64
+            }
+            let tail_len: u64 = n - val_end
+            let total: u64 = val_start + 1u64 + tail_len
+            if total > out.len() {
+                return 0u64
+            }
+            let k: u64 = 0u64
+            while k < val_start {
+                out[k] = raw[k]
+                k += 1u64
+            }
+            out[val_start] = 48u8
+            let t: u64 = 0u64
+            while t < tail_len {
+                out[val_start + 1u64 + t] = raw[val_end + t]
+                t += 1u64
+            }
+            return total
+        }
+        if val_end == end {
+            return 0u64
+        }
+        cur = val_end + 1u64
+    }
+    0u64
+}

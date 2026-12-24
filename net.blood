@@ -1,0 +1,106 @@
+namespace rightclickharvest
+
+// Server-to-client configuration sync packet codec (`rightclickharvest:config_sync`).
+//
+// Layout (8 bytes, fixed, zero heap allocation):
+//   [0..4] ASCII magic "RCH1" (0x52, 0x43, 0x48, 0x31)
+//   [4]    protocol version = 1
+//   [5]    flags: bit 0 = require_hoe, bit 1 = harvest_in_radius (bits 2..7 must be 0)
+//   [6]    hunger_level ordinal (0..=3)
+//   [7]    experience_type ordinal (0..=2)
+//
+// Client-only hidden fields (`hasUserBeenWarnedForNotUsingHoe`, `showServerWarning`)
+// are intentionally never overwritten by server sync packets.
+// There is intentionally no C2S config-write packet: remote players mutate server
+// config solely through `/rightclickharvest set`, which enforces `perm_level >= 2`.
+
+/// Named channel used for server-to-client config sync.
+pub const SYNC_CHANNEL_NAME: str = "rightclickharvest:config_sync"
+
+/// Exact wire byte length of a config sync packet.
+pub const SYNC_PACKET_BYTES: u64 = 8u64
+
+/// Current config sync wire protocol version.
+pub const SYNC_PROTO_VERSION: u8 = 1u8
+
+priv const SYNC_MAGIC_0: u8 = 0x52u8
+priv const SYNC_MAGIC_1: u8 = 0x43u8
+priv const SYNC_MAGIC_2: u8 = 0x48u8
+priv const SYNC_MAGIC_3: u8 = 0x31u8
+priv const SYNC_FLAG_REQUIRE_HOE: u8 = 1u8
+priv const SYNC_FLAG_HARVEST_IN_RADIUS: u8 = 2u8
+priv const SYNC_FLAG_MASK: u8 = 3u8
+
+/// Gameplay-scoped config payload carried by a server-to-client sync packet.
+@derive(Copy, Eq)
+pub struct SyncedConfig {
+    /// Server `requireHoe` value.
+    pub require_hoe: bool
+    /// Server `harvestInRadius` value.
+    pub harvest_in_radius: bool
+    /// Server `hungerLevel` value.
+    pub hunger_level: HungerLevel
+    /// Server `experienceType` value.
+    pub experience_type: ExperienceType
+}
+
+/// Encodes the four server-authoritative gameplay fields of `cfg` into an 8-byte packet.
+@budget(max_heap_allocs: 0)
+pub fn encode_config_sync(cfg: Config) -> [u8; 8] {
+    let flags: u8 = 0u8
+    if cfg.require_hoe {
+        flags = flags | SYNC_FLAG_REQUIRE_HOE
+    }
+    if cfg.harvest_in_radius {
+        flags = flags | SYNC_FLAG_HARVEST_IN_RADIUS
+    }
+    [
+        SYNC_MAGIC_0,
+        SYNC_MAGIC_1,
+        SYNC_MAGIC_2,
+        SYNC_MAGIC_3,
+        SYNC_PROTO_VERSION,
+        flags,
+        hunger_to_u8(cfg.hunger_level),
+        exp_to_u8(cfg.experience_type),
+    ]
+}
+
+/// Decodes and strictly validates an 8-byte config sync packet, failing closed on any anomaly.
+@budget(max_heap_allocs: 0)
+pub fn decode_config_sync(raw: [u8]) -> Option<SyncedConfig> {
+    if raw.len() != SYNC_PACKET_BYTES {
+        return .None
+    }
+    if raw[0u64] != SYNC_MAGIC_0
+        || raw[1u64] != SYNC_MAGIC_1
+        || raw[2u64] != SYNC_MAGIC_2
+        || raw[3u64] != SYNC_MAGIC_3
+    {
+        return .None
+    }
+    if raw[4u64] != SYNC_PROTO_VERSION {
+        return .None
+    }
+    let flags: u8 = raw[5u64]
+    if (flags & (~SYNC_FLAG_MASK)) != 0u8 {
+        return .None
+    }
+    let .Some(hl) = hunger_from_u8(raw[6u64]) else { return .None }
+    let .Some(et) = exp_from_u8(raw[7u64]) else { return .None }
+    .Some(SyncedConfig {
+        require_hoe: (flags & SYNC_FLAG_REQUIRE_HOE) != 0u8
+        harvest_in_radius: (flags & SYNC_FLAG_HARVEST_IN_RADIUS) != 0u8
+        hunger_level: hl
+        experience_type: et
+    })
+}
+
+/// Applies `synced` gameplay fields onto `cfg` while preserving client-only hidden fields.
+@budget(max_heap_allocs: 0)
+pub fn apply_synced_config(mut cfg: Config, synced: SyncedConfig) {
+    cfg.require_hoe = synced.require_hoe
+    cfg.harvest_in_radius = synced.harvest_in_radius
+    cfg.hunger_level = synced.hunger_level
+    cfg.experience_type = synced.experience_type
+}

@@ -1,0 +1,306 @@
+namespace rightclickharvest
+
+// Marrow SDK v3 lifecycle, command, network, UI, and interaction hooks.
+
+priv const MAX_SYNC_PLAYERS: u64 = 256u64
+priv const MAX_S2C_DRAIN: u32 = 16u32
+
+priv fn broadcast_config_sync(cfg: Config, channel: u64) needs { marrow.WorldRead, marrow.Net } {
+    let pkt: [u8; 8] = encode_config_sync(cfg)
+    let pids: [u32; 256] = [0u32; 256]
+    let count: u32 = marrow.WorldRead.player_list(mut pids)
+    let n: u64 = if count.to_u64() < MAX_SYNC_PLAYERS { count.to_u64() } else { MAX_SYNC_PLAYERS }
+    let i: u64 = 0u64
+    while i < n {
+        let pid: u32 = pids[i]
+        if pid != 0u32 {
+            let _: bool = marrow.Net.send_player(pid, channel, pkt)
+        }
+        i += 1u64
+    }
+}
+
+priv fn is_remote_server() -> bool needs { marrow.Ui } {
+    let empty: [u8; 0] = []
+    marrow.Ui.server_address(mut empty) > 0u32
+}
+
+priv fn commit_draft_config(mut st: LiveState) needs { marrow.Save, marrow.Ui } {
+    let prev: Config = st.cfg
+    let next: Config = st.draft_cfg
+    if is_remote_server() {
+        // On a remote server, submit only changed gameplay keys through the server-authoritative
+        // `/rightclickharvest set` command so the server enforces `perm_level >= 2`.
+        if next.require_hoe != prev.require_hoe {
+            let v: str = bool_name(next.require_hoe)
+            let _: bool = marrow.Ui.send_chat("/rightclickharvest set requireHoe $v")
+        }
+        if next.harvest_in_radius != prev.harvest_in_radius {
+            let v: str = bool_name(next.harvest_in_radius)
+            let _: bool = marrow.Ui.send_chat("/rightclickharvest set harvestInRadius $v")
+        }
+        if next.hunger_level != prev.hunger_level {
+            let v: str = hunger_name(next.hunger_level)
+            let _: bool = marrow.Ui.send_chat("/rightclickharvest set hungerLevel $v")
+        }
+        if next.experience_type != prev.experience_type {
+            let v: str = exp_name(next.experience_type)
+            let _: bool = marrow.Ui.send_chat("/rightclickharvest set experienceType $v")
+        }
+    } else {
+        st.cfg.require_hoe = next.require_hoe
+        st.cfg.harvest_in_radius = next.harvest_in_radius
+        st.cfg.hunger_level = next.hunger_level
+        st.cfg.experience_type = next.experience_type
+        config_save(st.cfg)
+    }
+}
+
+priv fn try_open_config_screen(mut st: LiveState) -> bool needs { marrow.Ui } {
+    if marrow.Ui.gui_screen_open() {
+        return false
+    }
+    if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+        st.draft_cfg = st.cfg
+        st.config_open = true
+        st.config_seen_open = marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+        st.open_ack_ticks = OPEN_ACK_TTL_TICKS
+        st.pending_open_ticks = 0u8
+        st.copied_link_ticks = 0u32
+        return true
+    }
+    false
+}
+
+priv fn close_config_screen(mut st: LiveState) needs { marrow.Ui } {
+    clear_session_ui(mut st)
+    let _: bool = marrow.Ui.close_local_screen()
+}
+
+/// Initializes Right Click Harvest state and loads `config/rightclickharvest.bcfg`.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].cfg = config_load()
+    sl[0u64].draft_cfg = sl[0u64].cfg
+    sl[0u64].initialized = true
+    clear_session_ui(mut sl[0u64])
+    marrow.Core.log(marrow.LogLevel.Info, "Initializing Right Click Harvest on Marrow")
+}
+
+/// Clears session-only UI state and drops the persistent state box on shutdown.
+pub fn on_shutdown() needs { marrow.Core } {
+    if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        clear_session_ui(mut sl[0u64])
+        marrow.state_release<StateAnchor>(move lease)
+    }
+    marrow.state_drop<StateAnchor>()
+}
+
+/// Reloads configuration and clears session-only UI state on world load (prevents ghost screens).
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].cfg = config_load()
+    sl[0u64].remote_synced = false
+    sl[0u64].initialized = true
+    clear_session_ui(mut sl[0u64])
+}
+
+/// Reloads configuration from `config/rightclickharvest.bcfg` when notified by the host.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].cfg = config_load()
+    if !sl[0u64].config_open {
+        sl[0u64].draft_cfg = sl[0u64].cfg
+    }
+}
+
+/// Sends the server's active gameplay config to a newly joined player.
+pub fn on_player_join() needs { marrow.Core, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let pkt: [u8; 8] = encode_config_sync(sl[0u64].cfg)
+    let _: bool = marrow.Net.send_player(ev.player_id, sl[0u64].hashes.sync_channel, pkt)
+}
+
+/// Drains and strictly validates inbound server-to-client config sync packets.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let ch: u64 = sl[0u64].hashes.sync_channel
+    let buf: [u8; 32] = [0u8; 32]
+    let drained: u32 = 0u32
+    while drained < MAX_S2C_DRAIN {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut buf) else {
+            break
+        }
+        drained += 1u32
+        if plen.to_u64() == SYNC_PACKET_BYTES {
+            if decode_config_sync(buf[0u64..SYNC_PACKET_BYTES]) is .Some(synced) {
+                apply_synced_config(mut sl[0u64].cfg, synced)
+                sl[0u64].remote_synced = true
+                if !sl[0u64].config_open {
+                    sl[0u64].draft_cfg = sl[0u64].cfg
+                }
+            }
+        }
+    }
+}
+
+/// Intercepts `/rightclickharvest` and `/rightclickharvest config` on the client to open the config screen.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    if !starts_with_rch_command(ev.text) {
+        return
+    }
+    match parse_command(ev.text) {
+        .OpenConfig => {
+            marrow.Core.cancel_event()
+            let .Some(lease) = claim_state() else { return }
+            defer marrow.state_release<StateAnchor>(move lease)
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            if !try_open_config_screen(mut sl[0u64]) {
+                // `ChatScreen` is usually still open while `sendCommand` runs; open once it closes.
+                sl[0u64].pending_open_ticks = PENDING_OPEN_TTL_TICKS
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Executes server-side `/rightclickharvest` subcommands with `perm_level >= 2` enforcement on writes.
+pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.Net } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    if !starts_with_rch_command(ev.text) {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let res: CommandResult = eval_server_command(mut sl[0u64].cfg, ev.text, ev.perm_level)
+    if !res.handled {
+        return
+    }
+    marrow.Core.cancel_event()
+    if res.reload_requested {
+        sl[0u64].cfg = config_load()
+        if !sl[0u64].config_open {
+            sl[0u64].draft_cfg = sl[0u64].cfg
+        }
+        broadcast_config_sync(sl[0u64].cfg, sl[0u64].hashes.sync_channel)
+    } else if res.changed {
+        config_save(sl[0u64].cfg)
+        if !sl[0u64].config_open {
+            sl[0u64].draft_cfg = sl[0u64].cfg
+        }
+        broadcast_config_sync(sl[0u64].cfg, sl[0u64].hashes.sync_channel)
+    }
+    // Private per-player chat delivery awaits GAP-RCH-10 (`WorldWrite.player_message`).
+    let lvl: marrow.LogLevel = if res.denied { marrow.LogLevel.Warn } else { marrow.LogLevel.Info }
+    if !res.message.is_empty() {
+        marrow.Core.log(lvl, res.message)
+    }
+}
+
+/// Advances deferred config-screen opening, `Escape` close, and `Copied!` feedback timers.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui } {
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    if sl[0u64].copied_link_ticks > 0u32 {
+        sl[0u64].copied_link_ticks -= 1u32
+    }
+
+    if sl[0u64].pending_open_ticks > 0u8 {
+        if !try_open_config_screen(mut sl[0u64]) {
+            sl[0u64].pending_open_ticks -= 1u8
+        }
+    }
+
+    if !sl[0u64].config_open {
+        return
+    }
+
+    let is_ours: bool = marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+    if is_ours {
+        sl[0u64].config_seen_open = true
+        if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+            close_config_screen(mut sl[0u64])
+        }
+    } else if sl[0u64].config_seen_open {
+        // Host closed or replaced our `MarrowScreen` (for example via Escape or another screen).
+        clear_session_ui(mut sl[0u64])
+    } else if sl[0u64].open_ack_ticks > 0u8 {
+        sl[0u64].open_ack_ticks -= 1u8
+    } else {
+        clear_session_ui(mut sl[0u64])
+    }
+}
+
+/// Renders the native config screen strictly while `CONFIG_SCREEN_ID` is the active `MarrowScreen`.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32() {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_open {
+        return
+    }
+    sl[0u64].config_seen_open = true
+    if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        close_config_screen(mut sl[0u64])
+        return
+    }
+    let action: ConfigScreenAction = draw_config_screen(
+        mut sl[0u64].draft_cfg,
+        sl[0u64].copied_link_idx,
+        sl[0u64].copied_link_ticks,
+    )
+    match action {
+        .None => {},
+        .SaveAndClose => {
+            commit_draft_config(mut sl[0u64])
+            close_config_screen(mut sl[0u64])
+        },
+        .CancelAndClose => {
+            close_config_screen(mut sl[0u64])
+        },
+        .CopyLink { index } => {
+            let _: bool = marrow.Ui.set_clipboard(link_url_for(index))
+            sl[0u64].copied_link_idx = index
+            sl[0u64].copied_link_ticks = LINK_COPIED_TICKS
+        },
+    }
+}
+
+/// Server-side block-interaction hook.
+///
+/// Fails closed (passes to vanilla without mutating blocks or fabricating drops) on Marrow
+/// `0.3.6` (`f2ab81b0`) pending `GAP-RCH-01` through `GAP-RCH-11` (vanilla `useItemOn` hook,
+/// real block loot-table rolling, crop `BlockPlantInfo`, `hurtAndBreak`, exhaustion, live XP
+/// and `ExperienceOrb.award`, arm swing, `awardStat`, `mayInteract`, private player message,
+/// and `BLOCK_TRANSFORMER` item flag). Once those SDK primitives land, this hook binds the
+/// live `HarvestBackend` layer directly to `run_block_use`.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let ev: marrow.BlockEvent = marrow.current_block_event()
+    if ev.hand != HAND_MAIN || ev.sneaking || ev.player_id == 0u32 {
+        return
+    }
+    // Intentionally pass without cancelling or altering the world until live `HarvestBackend`
+    // primitives (GAP-RCH-01..11) are present in the Marrow SDK.
+}

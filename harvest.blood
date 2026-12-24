@@ -1,0 +1,654 @@
+namespace rightclickharvest
+
+// Clean-room, deterministic harvest engine matching upstream
+// `io.github.jamalam360.rightclickharvest.RightClickHarvest` (`4.7.2+26.4.x`).
+//
+// Parameterized over `HarvestBackend` so every rule, tag check, radius shape,
+// tall-plant scan, replant-seed subtraction, hunger/XP gate, stat award, and
+// mid-radius hoe-break invariant is verified directly with zero fake loot tables.
+
+/// Vanilla `InteractionHand.MAIN_HAND` ordinal.
+pub const HAND_MAIN: u8 = 0u8
+
+/// Vanilla `InteractionHand.OFF_HAND` ordinal.
+pub const HAND_OFF: u8 = 1u8
+
+/// Vanilla `Direction.UP.get3DDataValue()`.
+pub const FACE_UP: u8 = 1u8
+
+/// Stat category code for `Stats.BLOCK_MINED`.
+pub const STAT_BLOCK_MINED: u8 = 0u8
+
+/// Stat category code for `Stats.ITEM_USED`.
+pub const STAT_ITEM_USED: u8 = 1u8
+
+/// Safety cap on downward blocks scanned when locating the base of sugar cane or cactus.
+pub const MAX_TALL_PLANT_SCAN: u32 = 512u32
+
+/// Classification of a block for RightClickHarvest rules.
+@derive(Copy, Eq)
+pub enum PlantKind {
+    /// Not handled by RightClickHarvest (includes `PitcherCropBlock`, `SweetBerryBushBlock`, `CaveVines`).
+    None
+    /// `instanceof CropBlock` (wheat, carrots, potatoes, beetroots, torchflower_crop, modded crops).
+    Crop
+    /// `instanceof CocoaBlock`.
+    Cocoa
+    /// `instanceof NetherWartBlock`.
+    NetherWart
+    /// `instanceof SugarCaneBlock`.
+    SugarCane
+    /// `instanceof CactusBlock`.
+    Cactus
+}
+
+/// Static and state-derived plant metadata for one block position.
+@derive(Copy, Eq)
+pub struct PlantInfo {
+    /// Plant category (`PlantKind.None` for non-harvestable blocks).
+    pub kind: PlantKind
+    /// Raw block state ID (`0` for air/unknown).
+    pub state_id: u32
+    /// Current growth age (`0` when not applicable).
+    pub age: u16
+    /// Maximum growth age (`CropBlock.getMaxAge()`, `2` for cocoa, `3` for nether wart).
+    pub max_age: u16
+    /// Whether the block is mature (`CropBlock.isMaxAge`, `age >= MAX_AGE` for cocoa/nether wart).
+    pub is_mature: bool
+    /// State ID with only the age property reset to `0` (preserving `facing`, `ropelogged`, etc.).
+    pub replant_state_id: u32
+    /// Canonical `xxh64("ns:path")` of the block.
+    pub block_hash: u64
+    /// Canonical `xxh64("ns:path")` of `state.getCloneItemStack(level, pos, true).getItem()`.
+    pub clone_item_hash: u64
+    /// Canonical `xxh64("ns:path")` of `replantState.getBlock().asItem()`.
+    pub block_item_hash: u64
+}
+
+/// Returns an empty non-plant `PlantInfo`.
+@budget(max_heap_allocs: 0)
+pub fn plant_info_none() -> PlantInfo {
+    PlantInfo {
+        kind: .None
+        state_id: 0u32
+        age: 0u16
+        max_age: 0u16
+        is_mature: false
+        replant_state_id: 0u32
+        block_hash: 0u64
+        clone_item_hash: 0u64
+        block_item_hash: 0u64
+    }
+}
+
+/// Pre-evaluated block-tag membership for one target block.
+@derive(Copy, Eq)
+pub struct BlockTagFlags {
+    /// True when in `#rightclickharvest:blacklist`.
+    pub blacklisted: bool
+    /// True when in `#rightclickharvest:hoe_never_required`.
+    pub hoe_never_required: bool
+    /// True when in `#rightclickharvest:radius_harvest_blacklist`.
+    pub radius_blacklisted: bool
+}
+
+/// Returns zeroed `BlockTagFlags`.
+@budget(max_heap_allocs: 0)
+pub fn block_tag_flags_none() -> BlockTagFlags {
+    BlockTagFlags {
+        blacklisted: false
+        hoe_never_required: false
+        radius_blacklisted: false
+    }
+}
+
+/// Snapshot of the acting player's state used for harvest gating and execution.
+@derive(Copy)
+pub struct PlayerSnapshot {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Vanilla game mode (`marrow.GAME_MODE_*`).
+    pub game_mode: u8
+    /// True when crouching/sneaking.
+    pub crouching: bool
+    /// True when `abilities.instabuild` (Creative mode).
+    pub instabuild: bool
+    /// Current food level (`0..=20`).
+    pub food_level: u32
+    /// Current experience level (`player.experienceLevel`).
+    pub xp_level: i32
+    /// Player world-space position (for `ExperienceOrb.award` and `playSound`).
+    pub pos: marrow.Vec3d
+    /// Canonical `xxh64` of the main-hand item (`0` when empty).
+    pub held_item_hash: u64
+    /// True when the main hand is empty.
+    pub held_empty: bool
+    /// Resolved `HoeTier` of the main-hand item.
+    pub hoe_tier: HoeTier
+}
+
+/// Context passed to `HarvestBackend.after_harvest`, matching upstream `HarvestContext`.
+@derive(Copy, Eq)
+pub struct HarvestContext {
+    /// Player entity ID who harvested the block.
+    pub player_id: u32
+    /// Canonical `xxh64` of the harvested block.
+    pub block_hash: u64
+    /// Dimension identifier.
+    pub dim: i32
+    /// Harvested block X coordinate.
+    pub x: i32
+    /// Harvested block Y coordinate.
+    pub y: i32
+    /// Harvested block Z coordinate.
+    pub z: i32
+}
+
+/// Outcome of a `run_block_use` invocation, matching upstream `EventResult<InteractionResult>`.
+@derive(Copy, Eq)
+pub enum HarvestOutcome {
+    /// Do not consume the interaction; let vanilla continue (`EventResult.pass()`).
+    Pass
+    /// Consume the interaction and swing the main hand (`EventResult.cancel(SUCCESS)`).
+    Success
+    /// Cancel the interaction without harvesting (`EventResult.cancel(FAIL)`).
+    Fail
+}
+
+/// Result of `eval_precheck` before inspecting crop maturity or tall-plant geometry.
+@derive(Copy, Eq)
+pub enum PrecheckResult {
+    /// Preconditions passed; continue to plant-specific harvest logic.
+    Allow
+    /// Pass silently to vanilla.
+    Pass
+    /// Pass to vanilla and emit the one-time `use_a_hoe_warning` if not yet shown.
+    PassWarnHoe
+}
+
+/// Host abstraction encapsulating the world/player operations needed by `run_block_use`.
+pub shareable service HarvestBackend {
+    /// Reads the current snapshot of `player_id`, or `.None` if absent.
+    fn player_snapshot(player_id: u32) -> Option<PlayerSnapshot>
+    /// Reads `PlantInfo` at `(dim, x, y, z)`.
+    fn plant_at(dim: i32, x: i32, y: i32, z: i32) -> PlantInfo
+    /// Reads `BlockTagFlags` for `block_hash`.
+    fn block_tags(block_hash: u64) -> BlockTagFlags
+    /// Returns inclusive `(min_y, max_y)` build bounds for `dim`.
+    fn world_y_bounds(dim: i32) -> (i32, i32)
+    /// Checks `ServerLevel.mayInteract(player, pos)` (spawn protection and world border).
+    fn may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool
+    /// Returns `true` when a break/place protection event vetoes modifying `(dim, x, y, z)`.
+    fn is_break_or_place_cancelled(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> bool
+    /// Awards a vanilla player statistic (`STAT_BLOCK_MINED` or `STAT_ITEM_USED`).
+    fn award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32)
+    /// Rolls the real block loot table, optionally subtracts 1 `replant_item_hash`, pops drops, and runs `spawnAfterBreak`.
+    fn drop_block_loot(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        player_id: u32,
+        replant_item_hash: u64,
+        remove_replant: bool,
+    )
+    /// Writes `state_id` (`0` = air) at `(dim, x, y, z)` with neighbor updates.
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32)
+    /// Damages the player's main-hand item with vanilla `hurtAndBreak` semantics.
+    fn damage_main_hand(player_id: u32, amount: u32)
+    /// Adds vanilla food exhaustion (`Player.causeFoodExhaustion`).
+    fn add_exhaustion(player_id: u32, amount: f32)
+    /// Adjusts player XP points (`ServerPlayer.giveExperiencePoints`).
+    fn add_xp_points(player_id: u32, delta: i32)
+    /// Spawns vanilla XP orbs (`ExperienceOrb.award`) at `pos`.
+    fn spawn_xp_orb(dim: i32, pos: marrow.Vec3d, amount: i32)
+    /// Plays a sound event at `pos`.
+    fn play_sound(sound_hash: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32)
+    /// Triggers the player's main-hand swing animation.
+    fn swing_main_hand(player_id: u32)
+    /// Sends the one-time `text.rightclickharvest.use_a_hoe_warning` message to `player_id`.
+    fn send_hoe_warning(player_id: u32)
+    /// Persists `hasUserBeenWarnedForNotUsingHoe = true`.
+    fn save_warned_flag()
+    /// Notifies listeners after a block is harvested (`AfterHarvest`).
+    fn after_harvest(ctx: HarvestContext)
+}
+
+/// Returns `true` when `kind` is a replanted aged crop (`Crop`, `Cocoa`, or `NetherWart`).
+@budget(max_heap_allocs: 0)
+pub fn is_replant_kind(kind: PlantKind) -> bool {
+    match kind {
+        .Crop => true,
+        .Cocoa => true,
+        .NetherWart => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `kind` is a tall plant (`SugarCane` or `Cactus`).
+@budget(max_heap_allocs: 0)
+pub fn is_tall_plant_kind(kind: PlantKind) -> bool {
+    match kind {
+        .SugarCane => true,
+        .Cactus => true,
+        _ => false,
+    }
+}
+
+/// Matches upstream `RightClickHarvest.isHarvestable(BlockState)`.
+@budget(max_heap_allocs: 0)
+pub fn is_plant_harvestable(plant: PlantInfo) -> bool {
+    if is_replant_kind(plant.kind) {
+        plant.is_mature
+    } else {
+        is_tall_plant_kind(plant.kind)
+    }
+}
+
+/// Returns the canonical sound event hash for harvesting `kind`.
+@budget(max_heap_allocs: 0)
+pub fn harvest_sound_hash(hashes: CachedHashes, kind: PlantKind) -> u64 {
+    match kind {
+        .NetherWart => hashes.sound_nether_wart_planted,
+        _ => hashes.sound_crop_planted,
+    }
+}
+
+/// Returns `true` when right-clicking the top face of sugar cane or cactus while holding the matching item,
+/// so vanilla stack-placement is allowed through unchanged.
+@budget(max_heap_allocs: 0)
+pub fn should_pass_tall_plant_place(
+    hashes: CachedHashes,
+    kind: PlantKind,
+    face: u8,
+    held_item_hash: u64,
+) -> bool {
+    if face != FACE_UP {
+        return false
+    }
+    match kind {
+        .SugarCane => held_item_hash == hashes.item_sugar_cane,
+        .Cactus => held_item_hash == hashes.item_cactus,
+        _ => false,
+    }
+}
+
+/// Evaluates upstream `onBlockUse` preconditions in exact upstream order.
+@budget(max_heap_allocs: 0)
+pub fn eval_precheck(
+    cfg: Config,
+    player: PlayerSnapshot,
+    hand: u8,
+    plant: PlantInfo,
+    tags: BlockTagFlags,
+    initial_call: bool,
+) -> PrecheckResult {
+    if player.game_mode == marrow.GAME_MODE_SPECTATOR || player.crouching || hand != HAND_MAIN {
+        return .Pass
+    }
+    if tags.blacklisted {
+        return .Pass
+    }
+    if cfg.hunger_level != .None && !player.instabuild && player.food_level == 0u32 {
+        return .Pass
+    }
+    if cfg.experience_type == .Cost && !player.instabuild && player.xp_level < XP_MAX_INCLUSIVE {
+        return .Pass
+    }
+    if !tags.hoe_never_required && cfg.require_hoe && !is_hoe_tier(player.hoe_tier) {
+        if is_plant_harvestable(plant) && player.held_empty {
+            return .PassWarnHoe
+        }
+        return .Pass
+    }
+    if !initial_call && tags.radius_blacklisted {
+        return .Pass
+    }
+    .Allow
+}
+
+/// Advances a SplitMix64 PRNG state and returns the next 64-bit output.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u32)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u32)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u32)
+}
+
+/// Samples an unbiased integer in `0..=2` (matching `UniformInt.of(0, 2)`).
+@budget(max_heap_allocs: 0)
+pub fn sample_uniform_0_to_2(mut rng_state: u64) -> i32 {
+    // 2^64 - 1 is divisible by 3, so [0, 2^64 - 1) contains an exact multiple of 3 values.
+    // Reject the single value u64::MAX to eliminate modulo bias completely.
+    let r: u64 = splitmix64_next(mut rng_state)
+    let tries: u32 = 0u32
+    while r == std.u64.MAX && tries < 8u32 {
+        r = splitmix64_next(mut rng_state)
+        tries += 1u32
+    }
+    (r % 3u64).to_i32()
+}
+
+/// Samples the signed XP delta for `exp_type` (`0`, `-2..=0` for `.Cost`, `0..=2` for `.Reward`).
+@budget(max_heap_allocs: 0)
+pub fn sample_xp_delta(exp_type: ExperienceType, mut rng_state: u64) -> i32 {
+    match exp_type {
+        .None => 0i32,
+        .Cost => -sample_uniform_0_to_2(mut rng_state),
+        .Reward => sample_uniform_0_to_2(mut rng_state),
+    }
+}
+
+/// Subtracts exactly `1` from the first non-empty drop stack whose item hash equals `replant_hash`.
+///
+/// Returns `true` if a replant item was removed. Never underflows and never removes more than `1`.
+@budget(max_heap_allocs: 0)
+pub fn subtract_replant_drop(
+    item_hashes: [u64],
+    mut counts: [i64],
+    replant_hash: u64,
+    air_hash: u64,
+    remove_replant: bool,
+) -> bool {
+    if !remove_replant || replant_hash == 0u64 || replant_hash == air_hash {
+        return false
+    }
+    let n: u64 = if item_hashes.len() < counts.len() { item_hashes.len() } else { counts.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if item_hashes[i] == replant_hash && counts[i] > 0i64 {
+            counts[i] = counts[i] - 1i64
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s: i64 = a.to_i64() + b.to_i64()
+    if s < -2147483648i64 || s > 2147483647i64 {
+        .None
+    } else {
+        .Some(s.to_i32())
+    }
+}
+
+/// Finds `bottom + 1` for a sugar cane or cactus column containing `(dim, x, y, z)`.
+///
+/// Returns `.None` when the plant is only 1 block tall or out of world bounds.
+pub fn find_tall_plant_break_y(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    target_kind: PlantKind,
+) -> Option<i32> needs { HarvestBackend } {
+    if !is_tall_plant_kind(target_kind) {
+        return .None
+    }
+    let (min_y, max_y): (i32, i32) = HarvestBackend.world_y_bounds(dim)
+    if y < min_y || y > max_y {
+        return .None
+    }
+    let bottom: i32 = y
+    let steps: u32 = 0u32
+    while bottom > min_y && steps < MAX_TALL_PLANT_SCAN {
+        let below_y: i32 = bottom - 1i32
+        let below: PlantInfo = HarvestBackend.plant_at(dim, x, below_y, z)
+        if below.kind != target_kind {
+            break
+        }
+        bottom = below_y
+        steps += 1u32
+    }
+    if bottom >= max_y {
+        return .None
+    }
+    let above_y: i32 = bottom + 1i32
+    let above: PlantInfo = HarvestBackend.plant_at(dim, x, above_y, z)
+    if above.kind != target_kind {
+        return .None
+    }
+    .Some(above_y)
+}
+
+priv fn complete_harvest(
+    cfg: Config,
+    hashes: CachedHashes,
+    mut rng_state: u64,
+    player: PlayerSnapshot,
+    plant: PlantInfo,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    remove_replant: bool,
+) -> HarvestOutcome needs { HarvestBackend } {
+    if remove_replant && plant.replant_state_id == 0u32 {
+        return .Pass
+    }
+    if HarvestBackend.is_break_or_place_cancelled(player.player_id, dim, x, y, z, plant.state_id) {
+        return .Fail
+    }
+    if plant.block_hash != 0u64 {
+        HarvestBackend.award_stat(player.player_id, STAT_BLOCK_MINED, plant.block_hash, 1i32)
+    }
+    if !player.held_empty && player.held_item_hash != 0u64 && player.held_item_hash != hashes.item_air {
+        HarvestBackend.award_stat(player.player_id, STAT_ITEM_USED, player.held_item_hash, 1i32)
+    }
+    HarvestBackend.drop_block_loot(
+        dim,
+        x,
+        y,
+        z,
+        plant.state_id,
+        player.player_id,
+        plant.clone_item_hash,
+        remove_replant,
+    )
+    if remove_replant {
+        HarvestBackend.set_block(dim, x, y, z, plant.replant_state_id)
+        if plant.block_item_hash != 0u64 && plant.block_item_hash != hashes.item_air {
+            HarvestBackend.award_stat(player.player_id, STAT_ITEM_USED, plant.block_item_hash, 1i32)
+        }
+    } else {
+        HarvestBackend.set_block(dim, x, y, z, 0u32)
+    }
+    if is_hoe_tier(player.hoe_tier) {
+        HarvestBackend.damage_main_hand(player.player_id, 1u32)
+    }
+    let exh: f32 = exhaustion_for(cfg.hunger_level)
+    if exh > 0.0f32 {
+        HarvestBackend.add_exhaustion(player.player_id, exh)
+    }
+    let xp: i32 = sample_xp_delta(cfg.experience_type, mut rng_state)
+    if xp < 0i32 {
+        HarvestBackend.add_xp_points(player.player_id, xp)
+    } else if xp > 0i32 {
+        HarvestBackend.spawn_xp_orb(dim, player.pos, xp)
+    }
+    HarvestBackend.play_sound(harvest_sound_hash(hashes, plant.kind), dim, player.pos, 1.0f32, 1.0f32)
+    HarvestBackend.after_harvest(HarvestContext {
+        player_id: player.player_id
+        block_hash: plant.block_hash
+        dim
+        x
+        y
+        z
+    })
+    .Success
+}
+
+priv fn run_block_use_inner(
+    mut cfg: Config,
+    hashes: CachedHashes,
+    mut rng_state: u64,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hand: u8,
+    initial_call: bool,
+) -> HarvestOutcome needs { HarvestBackend } {
+    if hand != HAND_MAIN {
+        return .Pass
+    }
+    let .Some(player) = HarvestBackend.player_snapshot(player_id) else {
+        return .Pass
+    }
+    if player.game_mode == marrow.GAME_MODE_SPECTATOR || player.crouching {
+        return .Pass
+    }
+    let plant: PlantInfo = HarvestBackend.plant_at(dim, x, y, z)
+    let tags: BlockTagFlags = HarvestBackend.block_tags(plant.block_hash)
+    match eval_precheck(cfg, player, hand, plant, tags, initial_call) {
+        .Pass => return .Pass,
+        .PassWarnHoe => {
+            if !cfg.has_user_been_warned_for_not_using_hoe {
+                HarvestBackend.send_hoe_warning(player_id)
+                cfg.has_user_been_warned_for_not_using_hoe = true
+                HarvestBackend.save_warned_flag()
+            }
+            return .Pass
+        },
+        .Allow => {},
+    }
+
+    if is_replant_kind(plant.kind) {
+        if !plant.is_mature {
+            return .Pass
+        }
+        let any_neighbor: bool = false
+        if initial_call && cfg.harvest_in_radius && !tags.radius_blacklisted && is_hoe_tier(player.hoe_tier) {
+            let offsets: [(i32, i32); 12] = [(0i32, 0i32); 12]
+            let n: u64 = radius_offsets(player.hoe_tier, mut offsets)
+            let i: u64 = 0u64
+            while i < n {
+                let (dx, dz): (i32, i32) = offsets[i]
+                if checked_add_i32(x, dx) is .Some(nx) {
+                    if checked_add_i32(z, dz) is .Some(nz) {
+                        let sub: HarvestOutcome = run_block_use_inner(
+                            mut cfg,
+                            hashes,
+                            mut rng_state,
+                            player_id,
+                            dim,
+                            nx,
+                            y,
+                            nz,
+                            face,
+                            hand,
+                            false,
+                        )
+                        if sub == .Success {
+                            any_neighbor = true
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        // Re-read player and center state after radius neighbors so a mid-radius hoe break,
+        // hunger depletion, or XP drop cannot bypass survival costs on the center block.
+        let .Some(cur_player) = HarvestBackend.player_snapshot(player_id) else {
+            return if any_neighbor { .Success } else { .Pass }
+        }
+        let cur_plant: PlantInfo = HarvestBackend.plant_at(dim, x, y, z)
+        if !is_replant_kind(cur_plant.kind) || !cur_plant.is_mature {
+            return if any_neighbor { .Success } else { .Pass }
+        }
+        if any_neighbor {
+            match eval_precheck(cfg, cur_player, hand, cur_plant, tags, true) {
+                .Allow => {},
+                _ => return .Success,
+            }
+        }
+        if !HarvestBackend.may_interact(player_id, dim, x, y, z) {
+            return if any_neighbor { .Success } else { .Pass }
+        }
+        let center_out: HarvestOutcome = complete_harvest(
+            cfg,
+            hashes,
+            mut rng_state,
+            cur_player,
+            cur_plant,
+            dim,
+            x,
+            y,
+            z,
+            true,
+        )
+        if center_out == .Pass && any_neighbor {
+            return .Success
+        }
+        return center_out
+    }
+
+    if is_tall_plant_kind(plant.kind) {
+        if should_pass_tall_plant_place(hashes, plant.kind, face, player.held_item_hash) {
+            return .Pass
+        }
+        let .Some(break_y) = find_tall_plant_break_y(dim, x, y, z, plant.kind) else {
+            return .Pass
+        }
+        if !HarvestBackend.may_interact(player_id, dim, x, break_y, z) {
+            return .Pass
+        }
+        let break_plant: PlantInfo = HarvestBackend.plant_at(dim, x, break_y, z)
+        let target: PlantInfo = if break_plant.kind == plant.kind { break_plant } else { plant }
+        return complete_harvest(
+            cfg,
+            hashes,
+            mut rng_state,
+            player,
+            target,
+            dim,
+            x,
+            break_y,
+            z,
+            false,
+        )
+    }
+
+    .Pass
+}
+
+/// Executes one top-level right-click harvest interaction (including tiered radius harvest and main-hand swing).
+pub fn run_block_use(
+    mut cfg: Config,
+    hashes: CachedHashes,
+    mut rng_state: u64,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hand: u8,
+) -> HarvestOutcome needs { HarvestBackend } {
+    let out: HarvestOutcome = run_block_use_inner(
+        mut cfg,
+        hashes,
+        mut rng_state,
+        player_id,
+        dim,
+        x,
+        y,
+        z,
+        face,
+        hand,
+        true,
+    )
+    if out == .Success {
+        HarvestBackend.swing_main_hand(player_id)
+    }
+    out
+}
