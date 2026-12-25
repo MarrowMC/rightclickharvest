@@ -183,6 +183,7 @@ pub shareable service HarvestBackend {
     /// Awards a vanilla player statistic (`STAT_BLOCK_MINED` or `STAT_ITEM_USED`).
     fn award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32)
     /// Rolls the real block loot table, optionally subtracts 1 `replant_item_hash`, pops drops, and runs `spawnAfterBreak`.
+    /// Returns `false` when the request could not be queued or was rejected (aborting the harvest atomically).
     fn drop_block_loot(
         dim: i32,
         x: i32,
@@ -192,7 +193,7 @@ pub shareable service HarvestBackend {
         player_id: u32,
         replant_item_hash: u64,
         remove_replant: bool,
-    )
+    ) -> bool
     /// Writes `state_id` (`0` = air) at `(dim, x, y, z)` with neighbor updates.
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32)
     /// Damages the player's main-hand item with vanilla `hurtAndBreak` semantics.
@@ -213,6 +214,27 @@ pub shareable service HarvestBackend {
     fn save_warned_flag()
     /// Notifies listeners after a block is harvested (`AfterHarvest`).
     fn after_harvest(ctx: HarvestContext)
+}
+
+/// Maps a Marrow SDK `marrow.PLANT_*` discriminant to `PlantKind`.
+///
+/// `PLANT_BERRY_BUSH` and `PLANT_OTHER_AGED` (pitcher crop, stems) map to `.None`
+/// so vanilla handles them unchanged, matching upstream `RightClickHarvest`.
+@budget(max_heap_allocs: 0)
+pub fn plant_kind_from_sdk(raw: u8) -> PlantKind {
+    if raw == marrow.PLANT_CROP {
+        .Crop
+    } else if raw == marrow.PLANT_COCOA {
+        .Cocoa
+    } else if raw == marrow.PLANT_NETHER_WART {
+        .NetherWart
+    } else if raw == marrow.PLANT_SUGAR_CANE {
+        .SugarCane
+    } else if raw == marrow.PLANT_CACTUS {
+        .Cactus
+    } else {
+        .None
+    }
 }
 
 /// Returns `true` when `kind` is a replanted aged crop (`Crop`, `Cocoa`, or `NetherWart`).
@@ -436,13 +458,7 @@ priv fn complete_harvest(
     if HarvestBackend.is_break_or_place_cancelled(player.player_id, dim, x, y, z, plant.state_id) {
         return .Fail
     }
-    if plant.block_hash != 0u64 {
-        HarvestBackend.award_stat(player.player_id, STAT_BLOCK_MINED, plant.block_hash, 1i32)
-    }
-    if !player.held_empty && player.held_item_hash != 0u64 && player.held_item_hash != hashes.item_air {
-        HarvestBackend.award_stat(player.player_id, STAT_ITEM_USED, player.held_item_hash, 1i32)
-    }
-    HarvestBackend.drop_block_loot(
+    if !HarvestBackend.drop_block_loot(
         dim,
         x,
         y,
@@ -451,7 +467,15 @@ priv fn complete_harvest(
         player.player_id,
         plant.clone_item_hash,
         remove_replant,
-    )
+    ) {
+        return .Pass
+    }
+    if plant.block_hash != 0u64 {
+        HarvestBackend.award_stat(player.player_id, STAT_BLOCK_MINED, plant.block_hash, 1i32)
+    }
+    if !player.held_empty && player.held_item_hash != 0u64 && player.held_item_hash != hashes.item_air {
+        HarvestBackend.award_stat(player.player_id, STAT_ITEM_USED, player.held_item_hash, 1i32)
+    }
     if remove_replant {
         HarvestBackend.set_block(dim, x, y, z, plant.replant_state_id)
         if plant.block_item_hash != 0u64 && plant.block_item_hash != hashes.item_air {
@@ -469,7 +493,9 @@ priv fn complete_harvest(
     }
     let xp: i32 = sample_xp_delta(cfg.experience_type, mut rng_state)
     if xp < 0i32 {
-        HarvestBackend.add_xp_points(player.player_id, xp)
+        if !player.instabuild {
+            HarvestBackend.add_xp_points(player.player_id, xp)
+        }
     } else if xp > 0i32 {
         HarvestBackend.spawn_xp_orb(dim, player.pos, xp)
     }

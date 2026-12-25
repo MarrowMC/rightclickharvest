@@ -62,6 +62,7 @@ priv struct FakeWorld {
     pub held_fortune: i64
     pub held_skip_next_damage: bool
     pub block_drops_rule: bool
+    pub fail_drop_loot: bool
     pub min_y: i32
     pub max_y: i32
     pub blocks: Vec<BlockEntry>
@@ -108,6 +109,7 @@ priv fn fw_new() -> FakeWorld {
         held_fortune: 0i64
         held_skip_next_damage: false
         block_drops_rule: true
+        fail_drop_loot: false
         min_y: -64i32
         max_y: 319i32
         blocks: Vec.new<BlockEntry>()
@@ -303,8 +305,11 @@ priv layer SimHarvestBackend(state: std.sync.Shared<std.sync.Mutex<FakeWorld>>):
         _player_id: u32,
         replant_item_hash: u64,
         remove_replant: bool,
-    ) {
-        std.sync.Shared.with_mutex<FakeWorld, ()>(state, |mut w: FakeWorld| {
+    ) -> bool {
+        std.sync.Shared.with_mutex<FakeWorld, bool>(state, |mut w: FakeWorld| -> bool {
+            if w.fail_drop_loot {
+                return false
+            }
             let ih: [u64; 8] = [0u64; 8]
             let cnt: [i64; 8] = [0i64; 8]
             let n: u64 = 0u64
@@ -329,6 +334,7 @@ priv layer SimHarvestBackend(state: std.sync.Shared<std.sync.Mutex<FakeWorld>>):
                 }
             }
             w.spawn_after_break_calls += 1u32
+            true
         })
     }
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -1386,7 +1392,13 @@ test "config_screen_layout_and_simhost_lifecycle" {
         marrow.state_release<StateAnchor>(move lease)
     }
 
-    // on_block_interact fails closed (no cancel, no fake drops) while blocked on core.
+    // Verify private command replies were delivered via send_player_message.
+    let cmd_msgs: Vec<marrow.SimPlayerMessage> = marrow.sim_player_messages(sim)
+    assert cmd_msgs.len() == 2u64
+    assert cmd_msgs[0u64].player_id == 7u32 && cmd_msgs[0u64].text.contains("Permission denied")
+    assert cmd_msgs[1u64].player_id == 7u32 && cmd_msgs[1u64].text.contains("REWARD")
+
+    // on_block_interact passes cleanly on air / non-plant blocks.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
         st.event_cancelled = false
     })
@@ -1435,8 +1447,11 @@ priv fn zero_alloc_hot_path_probe() -> bool {
         held_item_hash: 0u64, held_empty: true, hoe_tier: .None,
     }
     let pre: PrecheckResult = eval_precheck(cfg, p, HAND_MAIN, plant_info_none(), block_tag_flags_none(), true)
+    let pk_ok: bool = plant_kind_from_sdk(marrow.PLANT_CROP) == .Crop
+        && plant_kind_from_sdk(marrow.PLANT_BERRY_BUSH) == .None
+        && plant_kind_from_sdk(marrow.PLANT_OTHER_AGED) == .None
     bh != 0u64 && age == .Some(2u16) && wn > 0u64 && sub && cnt[0u64] == 2i64
-        && xp >= 0i32 && xp <= 2i32 && lay.panel.w > 0.0f32 && is_cmd && pre == .Allow
+        && xp >= 0i32 && xp <= 2i32 && lay.panel.w > 0.0f32 && is_cmd && pre == .Allow && pk_ok
 }
 
 test "hot_paths_zero_heap_allocs" {
@@ -1562,4 +1577,221 @@ test "config_screen_reset_cancel_links_reload_and_join_sync" {
         assert config_load().hunger_level == .High
         on_shutdown()
     }
+}
+
+priv fn sim_make_details(damage: u32, max_damage: u32, flags: u32) -> marrow.SimItemDetails {
+    let no_ench: [marrow.ItemEnchantment; 0] = []
+    let no_str: [str; 0] = []
+    marrow.sim_item_details_new(1u32, damage, max_damage, 0u64, flags, "", "", no_ench, no_str, "", "", no_str)
+}
+
+test "harvest_aborts_atomically_when_drop_loot_fails" {
+    let w: FakeWorld = fw_new()
+    fw_register_wheat(mut w)
+    fw_set_state(mut w, 0i32, 4i32, 2i32, 4i32, 17u32)
+    fw_equip_hoe(mut w, "minecraft:wooden_hoe", .Untiered, 10u32, 59u32)
+    w.fail_drop_loot = true
+    let s = std.sync.Shared.new_mutex<FakeWorld>(move w)
+    defer std.sync.Shared.release_mutex<FakeWorld>(move s)
+    let cfg: Config = config_default()
+    cfg.hunger_level = .High
+    let rng: u64 = 1u64
+    assert run_fw(s, mut cfg, mut rng, 4i32, 2i32, 4i32, 2u8, HAND_MAIN) == .Pass
+    std.sync.Shared.with_mutex<FakeWorld, ()>(s, |mut fw: FakeWorld| {
+        assert fw_get_state(fw, 0i32, 4i32, 2i32, 4i32) == 17u32
+        assert fw.held_durability == 10u32
+        assert fw.exhaustion == 0.0f32
+        assert fw.stats.len() == 0u64
+        assert fw.sounds.len() == 0u64
+        assert fw.swings == 0u32
+    })
+}
+
+test "live_backend_simhost_end_to_end" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let h: CachedHashes = cached_hashes_new()
+    let pid: u32 = 42u32
+    let _eid = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 4.5, y: 64.0, z: 4.5 })
+    marrow.sim_set_world_info(sim, 0i32, marrow.WorldInfo { min_y: -64i32, height: 384i32, ..marrow.world_info_empty() })
+    marrow.sim_set_player_vitals(sim, pid, .Some(marrow.PlayerVitals {
+        health: 20.0f32, max_health: 20.0f32, food: 20u32, saturation: 5.0f32,
+        game_mode: marrow.GAME_MODE_SURVIVAL, ..marrow.player_vitals_empty()
+    }))
+
+    let wheat_b: u64 = marrow.channel_hash("minecraft:wheat")
+    let wheat_s: u64 = marrow.channel_hash("minecraft:wheat_seeds")
+    let wart_h: u64 = marrow.channel_hash("minecraft:nether_wart")
+    let berry_h: u64 = marrow.channel_hash("minecraft:sweet_berry_bush")
+    let iron_hoe: u64 = marrow.channel_hash("minecraft:iron_hoe")
+    let stick: u64 = marrow.channel_hash("minecraft:stick")
+
+    marrow.sim_add_tag(sim, h.tag_low_tier_hoes, resource.key_from_bits(iron_hoe))
+    marrow.sim_set_block_plant_info(sim, 100u32, .Some(marrow.BlockPlantInfo {
+        kind: marrow.PLANT_CROP, is_mature: false, bonemealable: true, age: 0u16, max_age: 7u16,
+        replant_state_id: 100u32, block_hash: wheat_b, block_item_hash: wheat_s, clone_item_hash: wheat_s,
+    }))
+    marrow.sim_set_block_plant_info(sim, 107u32, .Some(marrow.BlockPlantInfo {
+        kind: marrow.PLANT_CROP, is_mature: true, bonemealable: false, age: 7u16, max_age: 7u16,
+        replant_state_id: 100u32, block_hash: wheat_b, block_item_hash: wheat_s, clone_item_hash: wheat_s,
+    }))
+    let wheat_loot: [marrow.LootStack; 2] = [
+        marrow.LootStack { item_hash: wheat_b, count: 1u32, meta_id: 0u32 },
+        marrow.LootStack { item_hash: wheat_s, count: 3u32, meta_id: 0u32 },
+    ]
+    marrow.sim_set_block_loot(sim, 107u32, wheat_loot)
+
+    marrow.sim_set_block_plant_info(sim, 200u32, .Some(marrow.BlockPlantInfo {
+        kind: marrow.PLANT_NETHER_WART, is_mature: false, bonemealable: false, age: 0u16, max_age: 3u16,
+        replant_state_id: 200u32, block_hash: wart_h, block_item_hash: wart_h, clone_item_hash: wart_h,
+    }))
+    marrow.sim_set_block_plant_info(sim, 203u32, .Some(marrow.BlockPlantInfo {
+        kind: marrow.PLANT_NETHER_WART, is_mature: true, bonemealable: false, age: 3u16, max_age: 3u16,
+        replant_state_id: 200u32, block_hash: wart_h, block_item_hash: wart_h, clone_item_hash: wart_h,
+    }))
+    let wart_loot: [marrow.LootStack; 1] = [
+        marrow.LootStack { item_hash: wart_h, count: 4u32, meta_id: 0u32 },
+    ]
+    marrow.sim_set_block_loot(sim, 203u32, wart_loot)
+
+    // Sweet berry bush must be ignored (left to vanilla).
+    marrow.sim_set_block_plant_info(sim, 303u32, .Some(marrow.BlockPlantInfo {
+        kind: marrow.PLANT_BERRY_BUSH, is_mature: true, bonemealable: false, age: 3u16, max_age: 3u16,
+        replant_state_id: 301u32, block_hash: berry_h, block_item_hash: berry_h, clone_item_hash: berry_h,
+    }))
+
+    // Place a 3x3 of mature wheat around (4, 64, 4), deny East (5, 64, 4), plus nether wart and berry bush.
+    provide { marrow.SimHost(sim) } {
+        let cfg: Config = config_default()
+        cfg.require_hoe = true
+        cfg.hunger_level = .Normal
+        cfg.experience_type = .Reward
+        config_save(cfg)
+        on_init()
+        let x: i32 = 3i32
+        while x <= 5i32 {
+            let z: i32 = 3i32
+            while z <= 5i32 {
+                marrow.WorldWrite.set_block(0i32, x, 64i32, z, 107u32)
+                z += 1i32
+            }
+            x += 1i32
+        }
+        marrow.WorldWrite.set_block(0i32, 10i32, 64i32, 10i32, 203u32)
+        marrow.WorldWrite.set_block(0i32, 12i32, 64i32, 10i32, 303u32)
+    }
+    marrow.sim_deny_interact(sim, 0i32, 5i32, 64i32, 4i32)
+
+    // 1. Empty hand with requireHoe=true -> sends one-time JSON warning, saves flag, does NOT cancel.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: pid, hand: 0u8, face: 1u8, x: 4i32, y: 64i32, z: 4i32, ..marrow.event_context_empty() })
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert config_load().has_user_been_warned_for_not_using_hoe
+    }
+    assert !marrow.sim_event_cancelled(sim)
+    let msgs: Vec<marrow.SimPlayerMessage> = marrow.sim_player_messages(sim)
+    assert msgs.len() == 1u64
+    assert msgs[0u64].kind == (marrow.MSG_KIND_SYSTEM | marrow.MSG_FLAG_JSON)
+    assert msgs[0u64].text.contains("text.rightclickharvest.use_a_hoe_warning")
+
+    // 2. Equip iron hoe (Low tier = 5-block cross, East denied => 4 harvested) in slot 0.
+    provide { marrow.SimHost(sim) } {
+        let _: bool = marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(iron_hoe), amount: 1i64, aux_val: 0u64,
+        })
+    }
+    marrow.sim_set_player_item_details(sim, pid, 0u16, sim_make_details(0u32, 250u32, 0u32))
+    marrow.sim_set_event_cancelled(sim, false)
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == 100u32
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 3i32) == 100u32
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 5i32) == 100u32
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 4i32) == 100u32
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 4i32) == 107u32 // denied by may_interact
+        assert marrow.WorldRead.get_block(0i32, 3i32, 64i32, 3i32) == 107u32 // diagonal untouched
+        let .Some(exh) = marrow.WorldRead.player_exhaustion(pid) else {
+            assert false
+            return
+        }
+        assert exh > 0.031f32 && exh < 0.033f32 // 4 * 0.008 = 0.032
+        let .Some(det) = marrow.WorldRead.player_item_details(pid, 0u16) else {
+            assert false
+            return
+        }
+        assert det.damage == 4u32
+    }
+    assert marrow.sim_event_cancelled(sim)
+    assert marrow.sim_player_stat_total(sim, pid, marrow.STAT_BLOCK_MINED, wheat_b) == 4i64
+    assert marrow.sim_player_stat_total(sim, pid, marrow.STAT_ITEM_USED, iron_hoe) == 4i64
+    assert marrow.sim_player_stat_total(sim, pid, marrow.STAT_ITEM_USED, wheat_s) == 4i64
+    assert marrow.sim_player_swings(sim).len() == 1u64
+
+    // Verify exact seed subtraction (4 * (3 - 1) = 8 seeds, 4 * 1 = 4 wheat) and SOUND_SOURCE_PLAYERS.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let w_sum: i64 = 0i64
+        let s_sum: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            if st.dropped_items[i].stack.key.bits == wheat_b { w_sum += st.dropped_items[i].stack.amount }
+            if st.dropped_items[i].stack.key.bits == wheat_s { s_sum += st.dropped_items[i].stack.amount }
+            i += 1u64
+        }
+        assert w_sum == 4i64 && s_sum == 8i64
+        assert st.sounds.len() == 4u64
+        assert st.sounds[0u64].sound_hash == h.sound_crop_planted
+        assert marrow.sound_flags_source(st.sounds[0u64].flags) == marrow.SOUND_SOURCE_PLAYERS
+    })
+
+    // 3. Stick with ITEM_FLAG_TRANSFORMER_HOE counts as a hoe and harvests nether wart (with block_drops=false -> 0 drops).
+    provide { marrow.SimHost(sim) } {
+        let _: bool = marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(stick), amount: 1i64, aux_val: 0u64,
+        })
+    }
+    marrow.sim_set_player_item_details(sim, pid, 0u16, sim_make_details(0u32, 0u32, marrow.ITEM_FLAG_TRANSFORMER_HOE))
+    marrow.sim_set_block_drops_rule(sim, false)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: pid, hand: 0u8, face: 1u8, x: 10i32, y: 64i32, z: 10i32, ..marrow.event_context_empty() })
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 10i32, 64i32, 10i32) == 200u32
+    }
+    assert marrow.sim_event_cancelled(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.sounds[4u64].sound_hash == h.sound_nether_wart_planted
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            assert st.dropped_items[i].stack.key.bits != wart_h
+            i += 1u64
+        }
+    })
+
+    // 4. Sweet berry bush is passed through to vanilla.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, marrow.EventContext { player_id: pid, hand: 0u8, face: 1u8, x: 12i32, y: 64i32, z: 10i32, ..marrow.event_context_empty() })
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldRead.get_block(0i32, 12i32, 64i32, 10i32) == 303u32
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    // 5. Remote-server config screen Done sends `/rightclickharvest set` instead of mutating local `.bcfg`.
+    marrow.sim_set_server_address(sim, "play.example.test")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.viewport_w = 640i32
+        st.viewport_h = 360i32
+    })
+    marrow.sim_set_command_text(sim, "rightclickharvest config")
+    provide { marrow.SimHost(sim) } { on_client_command() }
+    marrow.sim_click(sim, "rch.cfg.require_hoe")
+    marrow.sim_click(sim, "rch.cfg.done")
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        assert config_load().require_hoe // local `.bcfg` unchanged until server replies
+        on_shutdown()
+    }
+    assert marrow.sim_pending_chat_count(sim) == 1u64
+    assert marrow.sim_pending_chat_at(sim, 0u64) == .Some("/rightclickharvest set requireHoe false")
 }
