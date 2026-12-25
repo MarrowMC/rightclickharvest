@@ -19,7 +19,7 @@ Right-click mature crops and tall plants to harvest and replant them in one step
   - `#rightclickharvest:high_tier_hoes` (netherite and optional modded hoes): 13-block diamond (`radius = 2`, Manhattan).
 - **Full tool, hunger, XP, stat, and sound parity:** Damages held hoes via `ItemStack.hurtAndBreak` (Unbreaking, `unbreakable`, 0 damage in Creative, stops mid-radius if a hoe breaks while `requireHoe` is `true`), adds optional food exhaustion, deducts XP points (`COST`) or spawns real `ExperienceOrb`s (`REWARD`, repairs Mending gear), awards `BLOCK_MINED` and `ITEM_USED` stats, swings the main hand, and plays `minecraft:item.crop.plant` or `minecraft:item.nether_wart.plant` from the server on `SoundSource.PLAYERS`.
 - **Full tag customization with `/reload`:** `#rightclickharvest:blacklist`, `#rightclickharvest:hoe_never_required`, `#rightclickharvest:radius_harvest_blacklist`, and the three hoe-tier item tags (100 upstream entries total), refreshed live on `/reload`.
-- **Native config screen and multiplayer sync:** Run `/rightclickharvest` or `/rightclickharvest config` to open a pixel-snapped Minecraft-styled config screen with hover tooltips and upstream link copy buttons. Settings persist in `config/rightclickharvest.bcfg` and sync server-to-client on join and change.
+- **Native config screen, Mod Menu, and multiplayer sync:** Click **Configure** in Mod Menu (title screen, pause menu, or in-world) or run `/rightclickharvest` / `/rightclickharvest config` (with full Brigadier tab completion) to open a pixel-snapped Minecraft-styled config screen with hover tooltips and upstream link copy buttons. Settings persist in `config/rightclickharvest.bcfg` and sync server-to-client on join and change.
 - **11 upstream translations:** `en_us`, `de_de`, `es_ar`, `fr_fr`, `ja_jp`, `ko_kr`, `pt_br`, `ru_ru`, `tr_tr`, `uk_ua`, and `zh_cn`.
 
 ## Configuration
@@ -47,7 +47,7 @@ Stored in `config/rightclickharvest.bcfg`:
 ## Compatibility
 
 - **Minecraft:** `26.4.1` (standalone vanilla, no other mod loaders)
-- **Marrow runtime:** `v0.3.7+` (post-`v0.3.6` `main` `f73d2b41+`, `SDK_SCHEMA_HASH = 0xF5C8AC2DDE86D312`)
+- **Marrow runtime:** `v0.3.9+` (`sdk: "^0.3.8"`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
 - **Side:** Both (server-authoritative harvesting with optional client install; client install adds the native config screen and translations, and the one-time hoe warning embeds English fallbacks for vanilla-only clients)
 
 ## Development
