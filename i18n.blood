@@ -42,6 +42,10 @@ pub fn tr_exp(kind: ExperienceType) -> str needs { marrow.Assets } {
 /// Default `en_us` template for `text.rightclickharvest.use_a_hoe_warning`.
 pub const EN_USE_A_HOE_WARNING: str = "RightClickHarvest is configured to require holding a hoe for harvesting - do so, or set %s to %s in the config to disable this requirement. This message will only be shown once."
 
+/// Minecraft JSON text component for the one-time `use_a_hoe_warning` message with green
+/// highlights and embedded English fallbacks for vanilla-only clients on dedicated servers.
+pub const HOE_WARNING_JSON: str = "{\"translate\":\"text.rightclickharvest.use_a_hoe_warning\",\"fallback\":\"RightClickHarvest is configured to require holding a hoe for harvesting - do so, or set %s to %s in the config to disable this requirement. This message will only be shown once.\",\"with\":[{\"translate\":\"config.rightclickharvest.requireHoe\",\"fallback\":\"Require Hoe\",\"color\":\"green\"},{\"text\":\"false\",\"color\":\"green\"}]}"
+
 /// Substitutes the first two `%s` placeholders in `template` with `arg0` and `arg1`.
 ///
 /// Safe on arbitrary UTF-8 and on templates with fewer or more than two `%s` markers.

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "id": "01_config_and_tags",
-  "title": "RightClickHarvest Boot, Tag/Lang Loading, Native Config Screen, and Persistence",
-  "description": "Verifies fused rightclickharvest.clot boots on vanilla Minecraft 26.4.1 with zero unloaded server data, zero tag/lang errors, opens the native kit_vanilla config screen via real /rightclickharvest config chat input, renders hover tooltips, edits and persists options via Done, closes cleanly on Escape, and never leaks onto PauseScreen or ChatScreen.",
+  "title": "RightClickHarvest Config Screen, Tag/Lang Loading, and Save/Relaunch Persistence",
+  "description": "Verifies fused rightclickharvest.clot boots on vanilla Minecraft 26.4.1 with zero unloaded server data, opens the native kit_vanilla config screen via real /rightclickharvest config chat input, renders hover tooltips, edits and persists options via Done, closes cleanly on Escape, never leaks onto PauseScreen or ChatScreen, harvests a crop, and preserves both config and replanted crop state across save, clean quit, and relaunch with no ghost screen.",
   "mods": [
     "rightclickharvest"
   ],
@@ -18,10 +18,10 @@
     "loader_get_json: Failed to open JSON file",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
-    "Command failed (result=0): /gamerule ",
-    "Command failed (result=0): /time set 6000",
-    "Command failed (result=0): /difficulty peaceful",
-    "Command failed (result=0): /rightclickharvest "
+    "Command failed (result=0): /",
+    "Command failed (result=0): fill ",
+    "Command failed (result=0): setblock ",
+    "Command failed (result=0): save-all"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -93,6 +93,14 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/gamerule random_tick_speed 0"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/time set 6000"
       }
     },
@@ -109,7 +117,54 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/fill -4 62 -4 4 63 4 minecraft:dirt"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 63 2 minecraft:farmland[moisture=7]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 1 63 2 minecraft:water"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 2 minecraft:wheat[age=7]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 63 0 minecraft:smooth_stone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/rightclickharvest status"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
       }
     }
   ],
@@ -127,6 +182,29 @@
       "value": null,
       "timeout_ms": 5000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          0.5
+        ],
+        "yaw": 0,
+        "pitch": 25,
+        "dim": 0
+      },
+      "phase": "open_cfg"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
     },
     {
       "method": "POST",
@@ -456,6 +534,252 @@
       "value": null,
       "timeout_ms": 5000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with minecraft:wooden_hoe 1"
+      },
+      "phase": "persist_harvest"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          2.5
+        ],
+        "yaw": 0,
+        "pitch": 90,
+        "dim": 0
+      },
+      "phase": "persist_harvest"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "persist_harvest"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "minecraft:wheat",
+      "props": {
+        "age": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/save-all flush"
+      },
+      "phase": "persist_harvest"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    }
+  ],
+  "relaunch": {
+    "reuse_game_dir": true,
+    "world": "rch_e2e_cfg"
+  },
+  "reload_steps": [
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 20000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "minecraft:wheat",
+      "props": {
+        "age": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyT",
+        "action": "tap"
+      },
+      "phase": "reloaded"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.ChatScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "/rightclickharvest config"
+      },
+      "phase": "reloaded"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Enter",
+        "action": "tap"
+      },
+      "phase": "reloaded"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "com.marrow.mc264.MarrowScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 20,
+        "y": 20,
+        "space": "gui"
+      },
+      "phase": "reloaded"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_config_reloaded_720p.png",
+      "phase": "reloaded"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:rightclickharvest/rch.cfg.cancel",
+      "button": "left",
+      "phase": "reloaded"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/rightclickharvest status"
+      },
+      "phase": "reloaded"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
     }
   ],
   "assertions": [

@@ -181,7 +181,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
 }
 
 /// Executes server-side `/rightclickharvest` subcommands with `perm_level >= 2` enforcement on writes.
-pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.Net } {
+pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
     let ev: marrow.CommandEvent = marrow.current_command_event()
     if !starts_with_rch_command(ev.text) {
         return
@@ -207,9 +207,9 @@ pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, mar
         }
         broadcast_config_sync(sl[0u64].cfg, sl[0u64].hashes.sync_channel)
     }
-    // Private per-player chat delivery awaits GAP-RCH-10 (`WorldWrite.player_message`).
-    let lvl: marrow.LogLevel = if res.denied { marrow.LogLevel.Warn } else { marrow.LogLevel.Info }
     if !res.message.is_empty() {
+        let _: bool = marrow.WorldWrite.send_player_message(ev.sender_id, marrow.MSG_KIND_SYSTEM, res.message)
+        let lvl: marrow.LogLevel = if res.denied { marrow.LogLevel.Warn } else { marrow.LogLevel.Info }
         marrow.Core.log(lvl, res.message)
     }
 }
@@ -288,19 +288,216 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
     }
 }
 
-/// Server-side block-interaction hook.
-///
-/// Fails closed (passes to vanilla without mutating blocks or fabricating drops) on Marrow
-/// `0.3.6` (`f2ab81b0`) pending `GAP-RCH-01` through `GAP-RCH-11` (vanilla `useItemOn` hook,
-/// real block loot-table rolling, crop `BlockPlantInfo`, `hurtAndBreak`, exhaustion, live XP
-/// and `ExperienceOrb.award`, arm swing, `awardStat`, `mayInteract`, private player message,
-/// and `BLOCK_TRANSFORMER` item flag). Once those SDK primitives land, this hook binds the
-/// live `HarvestBackend` layer directly to `run_block_use`.
+/// Live Marrow SDK v3 `HarvestBackend` layer backed by `WorldRead`, `WorldWrite`, `Data`, and `Save`.
+pub layer LiveHarvestBackend(hashes: CachedHashes, ev_sneaking: bool): HarvestBackend
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save }
+{
+    fn player_snapshot(player_id: u32) -> Option<PlayerSnapshot> {
+        let .Some(v) = marrow.WorldRead.player_vitals(player_id) else {
+            return .None
+        }
+        if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
+            return .None
+        }
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        let (xp_level, _xp_prog, _xp_total): (i32, f32, i32) = marrow.WorldRead.player_xp(player_id)
+        let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+        let slot: u16 = if sel <= 8u32 { sel.to_u16() } else { 0u16 }
+        let st: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+        let held_empty: bool = marrow.stack_handle_is_empty(st) || st.key.bits == hashes.item_air
+        let held_hash: u64 = if held_empty { 0u64 } else { st.key.bits }
+        let has_hoe_tf: bool = if held_empty {
+            false
+        } else {
+            match marrow.WorldRead.player_item_details(player_id, slot) {
+                .Some(d) => (d.flags & marrow.ITEM_FLAG_TRANSFORMER_HOE) != 0u32,
+                .None => false,
+            }
+        }
+        let hoe_tier: HoeTier = if held_empty {
+            .None
+        } else {
+            classify_hoe_tier(hashes, held_hash, has_hoe_tf)
+        }
+        let crouching: bool = ev_sneaking || (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+        let instabuild: bool = v.game_mode == marrow.GAME_MODE_CREATIVE
+        .Some(PlayerSnapshot {
+            player_id
+            game_mode: v.game_mode
+            crouching
+            instabuild
+            food_level: v.food
+            xp_level
+            pos
+            held_item_hash: held_hash
+            held_empty
+            hoe_tier
+        })
+    }
+    fn plant_at(dim: i32, x: i32, y: i32, z: i32) -> PlantInfo {
+        let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+        if sid == 0u32 || sid == marrow.BLOCK_UNLOADED {
+            return plant_info_none()
+        }
+        let .Some(pi) = marrow.WorldRead.block_plant_info(sid) else {
+            return plant_info_none()
+        }
+        let kind: PlantKind = plant_kind_from_sdk(pi.kind)
+        if kind == .None {
+            return plant_info_none()
+        }
+        PlantInfo {
+            kind
+            state_id: sid
+            age: pi.age
+            max_age: pi.max_age
+            is_mature: pi.is_mature
+            replant_state_id: pi.replant_state_id
+            block_hash: pi.block_hash
+            clone_item_hash: pi.clone_item_hash
+            block_item_hash: pi.block_item_hash
+        }
+    }
+    fn block_tags(block_hash: u64) -> BlockTagFlags {
+        if block_hash == 0u64 {
+            return block_tag_flags_none()
+        }
+        BlockTagFlags {
+            blacklisted: is_block_blacklisted(hashes, block_hash)
+            hoe_never_required: is_block_hoe_never_required(hashes, block_hash)
+            radius_blacklisted: is_block_radius_blacklisted(hashes, block_hash)
+        }
+    }
+    fn world_y_bounds(dim: i32) -> (i32, i32) {
+        match marrow.WorldRead.world_info(dim) {
+            .Some(wi) if wi.height > 0i32 => {
+                let max_y64: i64 = wi.min_y.to_i64() + wi.height.to_i64() - 1i64
+                let max_y: i32 = if max_y64 > 2147483647i64 { 2147483647i32 } else { max_y64.to_i32() }
+                (wi.min_y, max_y)
+            },
+            _ => (-64i32, 319i32),
+        }
+    }
+    fn may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        marrow.WorldRead.player_may_interact(player_id, dim, x, y, z)
+    }
+    fn is_break_or_place_cancelled(_player_id: u32, _dim: i32, _x: i32, _y: i32, _z: i32, _state_id: u32) -> bool {
+        false
+    }
+    fn award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) {
+        let sdk_stat: u8 = if stat_type == STAT_BLOCK_MINED {
+            marrow.STAT_BLOCK_MINED
+        } else {
+            marrow.STAT_ITEM_USED
+        }
+        let _: bool = marrow.WorldWrite.player_award_stat(player_id, sdk_stat, target_hash, amount)
+    }
+    fn drop_block_loot(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        player_id: u32,
+        replant_item_hash: u64,
+        remove_replant: bool,
+    ) -> bool {
+        let flags: u32 = marrow.DROP_LOOT_SPAWN_AFTER_BREAK
+            | marrow.DROP_LOOT_DROP_XP
+            | marrow.DROP_LOOT_CHECK_MAY_INTERACT
+        let sub_count: u32 = 0u32
+        if remove_replant {
+            flags = flags | marrow.DROP_LOOT_SUBTRACT_CLONE
+            sub_count = 1u32
+        }
+        marrow.WorldWrite.drop_block_loot(
+            dim,
+            x,
+            y,
+            z,
+            state_id,
+            player_id,
+            marrow.TOOL_SLOT_MAINHAND,
+            replant_item_hash,
+            sub_count,
+            flags,
+        )
+    }
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        marrow.WorldWrite.set_block(dim, x, y, z, state_id)
+    }
+    fn damage_main_hand(player_id: u32, amount: u32) {
+        let _: marrow.ItemDamageResult = marrow.WorldWrite.damage_player_item(
+            player_id,
+            marrow.PLAYER_SLOT_MAIN_HAND,
+            amount,
+        )
+    }
+    fn add_exhaustion(player_id: u32, amount: f32) {
+        let _: bool = marrow.WorldWrite.player_add_exhaustion(player_id, amount)
+    }
+    fn add_xp_points(player_id: u32, delta: i32) {
+        let _: i32 = marrow.WorldWrite.player_add_xp(player_id, delta)
+    }
+    fn spawn_xp_orb(dim: i32, pos: marrow.Vec3d, amount: i32) {
+        let _: bool = marrow.WorldWrite.spawn_xp_orb(dim, pos, amount)
+    }
+    fn play_sound(sound_hash: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32) {
+        let flags: u16 = marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_PLAYERS, false).unwrap_or(0u16)
+        marrow.WorldWrite.play_sound(sound_hash, 0u64, dim, pos, volume, pitch, flags)
+    }
+    fn swing_main_hand(player_id: u32) {
+        let _: bool = marrow.WorldWrite.player_swing(player_id, marrow.HAND_MAIN)
+    }
+    fn send_hoe_warning(player_id: u32) {
+        let _: bool = marrow.WorldWrite.send_player_message(
+            player_id,
+            marrow.MSG_KIND_SYSTEM | marrow.MSG_FLAG_JSON,
+            HOE_WARNING_JSON,
+        )
+    }
+    fn save_warned_flag() {
+        marrow.Save.cfg_set(CFG_KEY_WARNED_NO_HOE, "true")
+    }
+    fn after_harvest(_ctx: HarvestContext) {}
+}
+
+/// Server-side block-interaction hook driving live right-click harvesting and replanting.
 pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
     let ev: marrow.BlockEvent = marrow.current_block_event()
     if ev.hand != HAND_MAIN || ev.sneaking || ev.player_id == 0u32 {
         return
     }
-    // Intentionally pass without cancelling or altering the world until live `HarvestBackend`
-    // primitives (GAP-RCH-01..11) are present in the Marrow SDK.
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].initialized {
+        sl[0u64].cfg = config_load()
+        sl[0u64].draft_cfg = sl[0u64].cfg
+        sl[0u64].initialized = true
+    }
+    let hashes: CachedHashes = sl[0u64].hashes
+    let cfg: Config = sl[0u64].cfg
+    let rng_state: u64 = sl[0u64].rng_state
+    let outcome: HarvestOutcome = provide { LiveHarvestBackend(hashes, ev.sneaking) } {
+        run_block_use(
+            mut cfg,
+            hashes,
+            mut rng_state,
+            ev.player_id,
+            ev.dim,
+            ev.x,
+            ev.y,
+            ev.z,
+            ev.face,
+            ev.hand,
+        )
+    }
+    sl[0u64].cfg = cfg
+    sl[0u64].rng_state = rng_state
+    match outcome {
+        .Pass => {},
+        .Success => marrow.Core.cancel_event(),
+        .Fail => marrow.Core.cancel_event(),
+    }
 }
