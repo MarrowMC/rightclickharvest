@@ -2,6 +2,20 @@
 
 All notable changes to this unofficial Marrow port of Right Click Harvest are documented here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Mod Menu Integration**: Added full Mod Menu catalog metadata (description, upstream icon, authors, credits, homepage, issues, Modrinth and Discord links, and `has_config_screen: true`) and wired the Configure button so you can open the Right Click Harvest config screen directly from Mod Menu on the title screen, pause menu, or in-world. ([#2](https://github.com/MarrowMC/rightclickharvest/pull/2))
+- **Command Tab Completion**: Registered the `/rightclickharvest` Brigadier command tree with tab-completion suggestions for `config`, `status`, `get`, `set` (including per-option boolean and enum values), `reload`, and `reset`. ([#2](https://github.com/MarrowMC/rightclickharvest/pull/2))
+
+### Config & Commands
+
+#### Improvements
+
+- Subscribed to `.ScreenLifecycle` to handle `SCREEN_EVENT_OPEN_CONFIG` via `Ui.open_local_screen_ex` with `SCREEN_FLAG_ALLOW_OVER_MENU` (plus `SCREEN_FLAG_PAUSE`, and `SCREEN_FLAG_MENU_BG` outside a world), clear session UI on `SCREEN_EVENT_CLOSE`, and respect `Ui.is_screen_suspended()`. ([#2](https://github.com/MarrowMC/rightclickharvest/pull/2))
+- Added `commands:` and `MCAT` metadata fields to `marrow.blood` and bumped `sdk` to `^0.3.8` for Marrow `v0.3.9` compatibility. ([#2](https://github.com/MarrowMC/rightclickharvest/pull/2))
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights
