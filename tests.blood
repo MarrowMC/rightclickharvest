@@ -1313,6 +1313,7 @@ test "config_screen_layout_and_simhost_lifecycle" {
     marrow.sim_click(sim, "rch.cfg.done")
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
+        marrow.sim_advance_frame(sim)
         assert !marrow.Ui.gui_screen_open()
         let saved: Config = config_load()
         assert saved.require_hoe
@@ -1333,6 +1334,7 @@ test "config_screen_layout_and_simhost_lifecycle" {
     marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
     provide { marrow.SimHost(sim) } {
         on_client_tick()
+        marrow.sim_advance_frame(sim)
         assert !marrow.Ui.gui_screen_open()
         assert config_load().require_hoe
     }
@@ -1372,6 +1374,7 @@ test "config_screen_layout_and_simhost_lifecycle" {
     assert marrow.sim_event_cancelled(sim)
 
     marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, flags: 2u32, ..marrow.event_context_empty() })
+    marrow.sim_set_command_text(sim, "rightclickharvest set experienceType REWARD")
     provide { marrow.SimHost(sim) } {
         on_command_exec()
         assert config_load().experience_type == .Reward
@@ -1572,6 +1575,7 @@ test "config_screen_reset_cancel_links_reload_and_join_sync" {
     marrow.sim_click(sim, "rch.cfg.cancel")
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
+        marrow.sim_advance_frame(sim)
         assert !marrow.Ui.gui_screen_open()
         assert config_load().require_hoe
         assert config_load().hunger_level == .High
